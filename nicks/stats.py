@@ -127,13 +127,17 @@ def run_record(db, plan_id: str, journal: Path) -> dict:
     live = [t for t in data["tasks"] if t["status"] != "superseded"]
     end = (data["concluded"] or {}).get("t")
     final = reviews[-1] if reviews else None
+    released = bool(final and final['rounds'] and final['rounds'][-1].get('released'))
+    if not released:
+        verdict = dict(verdict, tally=None)
     impl_models = sorted({a["actual_model"] or _model_of(a["worker"]) for a in workers if a["status"] == "verified"})
     reviewer_models = Counter(s["final"]["actual_model"] or _model_of(s["final"]["route"])
                               for s in (final["slots"] if final else []) if s["final"])
     judges = {}
     if final and final["rounds"]:
         for m, b in final["rounds"][-1]["ballots"].items():
-            judges[m] = {"model": b.get("model"), "vote": b.get("vote") if b.get("valid") else "INVALID"}
+            judges[m] = {"model": b.get("model"),
+                         "vote": (b.get("vote") if b.get("valid") else "INVALID") if released else "SEALED"}
     status = plan.get("status") or "planned"
     return {
         "plan": plan["id"], "journal": str(journal), "feature": plan["manifest"].get("feature"),

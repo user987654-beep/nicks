@@ -167,9 +167,12 @@ def scale_round(db, job_id, source_round=None):
         return nq._round(db,job_id,round_)
 
 
-def deliberation_purpose(rnd, member, own_review=None):
+def deliberation_purpose(rnd, member, own_review=None, *, job=None):
     from . import nickquisition as nq
     purpose=member+f" nq{rnd['round']}-deliberation\n"+nq.ROLE[member]+'\nThis is the single deliberation round. Evaluate the shared original evidence independently.'
+    if job and job.get('params', {}).get('judicial_protocol'):
+        from .judicial_protocol import deliberation_prompt
+        purpose = member+f" nq{rnd['round']}-deliberation\n"+deliberation_prompt(job, member, '')
     if own_review:
         purpose+='\nYour own replacement blind review: '+(Path(own_review['dir'])/'response.txt').read_bytes().decode('utf-8')
     return purpose
@@ -183,7 +186,7 @@ def deliberation(db,job,rnd,member,runner,provider,model,out,timeout,own_review=
         if row['delivery_version'] != 2:
             raise ValueError('historical delivery bundles are read-only')
         if purpose is None:
-            purpose=deliberation_purpose(rnd,member,own_review)
+            purpose=deliberation_purpose(rnd,member,own_review,job=job)
         if member=='neutral' and provider!='anthropic':
             from .evil import CodexRunner
             runner=CodexRunner(sandbox=runner.sandbox,model=model,binary=runner.binary,
@@ -201,8 +204,41 @@ def deliberation(db,job,rnd,member,runner,provider,model,out,timeout,own_review=
         return EvilResult(ok=False,error_class='evidence',error='INCOMPLETE evidence delivery: '+str(exc))
 
 
-def ballot_delivery(db,job,rnd,member,delib):
+def ballot_delivery(db,job,rnd,member,delib, *, final=None):
+    if final is None:
+        final = bool(job.get('params', {}).get('judicial_protocol'))
+    if final:
+        return final_delivery(db, job, rnd, member, delib)
     row=bundle_row(db,job['id'],rnd['round'])
+    if job.get('params', {}).get('judicial_protocol'):
+        from . import judicial_protocol as protocol, nickquisition as nq
+        if (delib['job_id'] != job['id'] or delib['member'] != member or
+                delib['stage'] != f"nq{rnd['round']}-deliberation" or delib['status'] != 'ok'):
+            raise ValueError('deliberation is not attributed to this member/round')
+        own = replacement_review(db, job, rnd, member, delib)
+        if row:
+            expected = deliberation_purpose(rnd, member, own, job=job)
+        else:
+            evidence = Path(rnd['evidence_path']).read_bytes().decode('utf-8')
+            actual = (Path(delib['dir'])/'prompt.txt').read_bytes().decode('utf-8')
+            if own:
+                review = protocol.response(own)['text']
+                # Framing is random at invocation time. Validate that exact saved
+                # framing, including its paired marker, rather than drawing again.
+                note = nq.FALLBACK_NOTE.format(model=delib['model'], original=nq._blind_reviewer_model(db,job['id']),
+                                              review=review, b='\x00BOUNDARY\x00')
+                template = protocol.deliberation_prompt(job, member, evidence + note)
+                parts = template.split('\x00BOUNDARY\x00')
+                match = re.fullmatch(re.escape(parts[0]) + r'([a-f0-9]{16})' + re.escape(parts[1])
+                                     + r'\1' + re.escape(parts[2]), actual)
+                if not match or match[1] in review:
+                    raise ValueError('replacement deliberation request differs from frozen instructions/evidence')
+                evidence += note.replace('\x00BOUNDARY\x00', match[1])
+            expected = protocol.deliberation_prompt(job, member, evidence)
+            if actual != expected:
+                raise ValueError('deliberation request differs from frozen instructions/evidence')
+        if delib['prompt_sha256'] != sha256_bytes(expected.encode()):
+            raise ValueError('deliberation purpose differs from frozen instructions/evidence')
     if not row:return {}
     validate_bundle(db,job,rnd)
     directory=Path(delib['dir']);ref=directory/'delivery-ref.json'
@@ -226,3 +262,80 @@ def ballot_delivery(db,job,rnd,member,delib):
                                   (directory/'response.txt').read_bytes().decode('utf-8') if version == 2 else (directory/'response.txt').read_text(),delib['model'],
                                   scope=scope if version == 2 else None, legacy=version == 1)
     return {'delivery_sha256':hash_,'manifest_sha256':row['manifest_sha256']}
+
+
+def final_response(db, job, rnd, member, runner, provider, model, timeout, purpose):
+    """One final response; the existing delivery engine owns bounded substeps/retries."""
+    from . import judicial_protocol as protocol, nickquisition as nq
+    from .evil import _new_run, _finish_run
+    row, value = protocol.packet(db, job, rnd)
+    prompt = purpose+'\n\n=== FINAL SHARED PEER PACKET '+row['sha256']+' START ===\n'+value['shared']+'\n=== FINAL SHARED PEER PACKET END ==='
+    # A scaled investigation remains scaled at final response. Inline finals use
+    # the identical shared text; role instructions/own notes stay outside it.
+    bounded = bool(bundle_row(db,job['id'],rnd['round'])) or len(prompt.encode('utf-8')) > delivery.MAX_REQUEST
+    if not bounded:
+        return nq._execute(db, job, member, f"nq{rnd['round']}-vote", prompt, runner, provider, model, timeout)
+    run = _new_run(db, job['id'], f"nq{rnd['round']}-vote", runner.version()+' (bounded subscription)',
+                   model, purpose, None, member=member)
+    if member == 'neutral' and provider != 'anthropic':
+        from .evil import CodexRunner
+        runner=CodexRunner(sandbox=runner.sandbox,model=model,binary=runner.binary,
+                           sandbox_extra_ro=runner.extra_ro,sandbox_extra_rw=runner.extra_rw)
+    scope=delivery.digest((provider+':'+str(model)).encode())[:16]
+    store=Path(rnd['evidence_path']).parent/'final-delivery'/member/scope
+    deadline=time.monotonic()+timeout
+    result=delivery.run(Path(row['path']).parent/'peer-bundle',row['manifest_sha256'],rnd['artifact'],store,purpose,
+        lambda p,d: delivery.invoke_existing(runner,provider,model,p,Path(job['snapshot']['snapshot_dir']),d,
+                                             max(1,deadline-time.monotonic()),bounded=True),
+        identity=lambda:getattr(runner,'provider',provider),restore_identity=lambda x:delivery.pin_runner(runner,x),
+        output=Path(run['dir']),deadline=deadline,
+        scope=delivery.production_scope(job['id'],rnd['artifact'],rnd['round'],member,f"nq{rnd['round']}-vote",delivery.digest(purpose.encode())))
+    return _finish_run(db,run,result)
+
+
+def replacement_review(db, job, rnd, member, run):
+    """Resolve the replacement's own original, completed before this invocation."""
+    own = None
+    if member == 'neutral':
+        from .nickquisition import _blind_reviewer_model
+        if run['model'] != _blind_reviewer_model(db, job['id']):
+            candidates = [r for r in db.adversary_runs(job['id'], f"nq{rnd['round']}-fallback-review", member=member)
+                          if r['status']=='ok' and r['model']==run['model'] and (r['finished_at'] or 0)<=run['started_at']]
+            if not candidates:
+                raise ValueError('judge lacks its own prior replacement blind review')
+            own = candidates[-1]
+    return own
+
+
+def final_delivery(db, job, rnd, member, run):
+    from . import judicial_protocol as protocol
+    row, value = protocol.packet(db, job, rnd)
+    if (run['member'] != member or run['job_id'] != job['id'] or
+            run['stage'] != f"nq{rnd['round']}-vote" or run['status'] != 'ok'):
+        raise ValueError('final response is not attributed to this member/round')
+    text = protocol.response(run)['text']
+    own = replacement_review(db, job, rnd, member, run)
+    purpose = protocol.final_purpose(job, rnd, member, row['sha256'], own)
+    directory = Path(run['dir'])
+    ref = directory/'delivery-ref.json'
+    if not ref.exists():
+        # Match the captured original request to the common frozen packet and
+        # its stored prompt hash. No inference from a prose claim of delivery.
+        prompt = (directory/'prompt.txt').read_bytes()
+        marker = ('=== FINAL SHARED PEER PACKET '+row['sha256']+' START ===\n'+value['shared']+
+                  '\n=== FINAL SHARED PEER PACKET END ===').encode()
+        expected = (purpose+'\n\n').encode()+marker
+        if prompt != expected or sha256_bytes(prompt) != run['prompt_sha256']:
+            raise ValueError('final response did not receive the frozen shared peer packet')
+        return {}
+    if run['prompt_sha256'] != sha256_bytes(purpose.encode()):
+        raise ValueError('final purpose differs from frozen instructions')
+    data = json.loads(ref.read_text())
+    if Path(data['bundle']).resolve() != (Path(row['path']).parent/'peer-bundle').resolve():
+        raise ValueError('final judge received a different peer bundle')
+    allowed=(Path(rnd['evidence_path']).parent/'final-delivery'/member).resolve()
+    if not Path(data['receipt']).resolve().is_relative_to(allowed):
+        raise ValueError('final receipt outside member delivery directory')
+    scope=delivery.production_scope(job['id'],rnd['artifact'],rnd['round'],member,run['stage'],run['prompt_sha256'])
+    receipt=delivery.verify_receipt(ref,row['manifest_sha256'],rnd['artifact'],member,text,run['model'],scope=scope)
+    return {'delivery_sha256':receipt,'manifest_sha256':row['manifest_sha256']}

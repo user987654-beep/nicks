@@ -515,7 +515,7 @@ def cmd_nickquisition(args) -> int:
         text = sys.stdin.read() if args.file in (None, "-") else Path(args.file).read_text(encoding="utf-8")
         b = nq.submit_good(db, job["id"], vote=args.vote, artifact=args.artifact or "", justification=args.justification or "",
                            deliberation=text, model=args.model)
-        print(f"Good Nick's ballot recorded for round {b['round']}: {b['vote']} (hash {b['record_sha256'][:12]}). "
+        print(f"Good Nick's private submission recorded for round {b['round']} (hash {b['record_sha256'][:12]}). "
               f"Next: nicks nickquisition convene {job['id']}")
         return EXIT_OK
     from . import nq_live
@@ -524,8 +524,6 @@ def cmd_nickquisition(args) -> int:
         # Gate passed above: the Council's reviews and reconciliation are complete. No ballot is shown yet.
         cur = nq.current_round(db, job["id"])
         n = (cur or {}).get("round") or 1
-        if cur and db.one("SELECT 1 FROM nq_verdicts WHERE job_id=? AND round=?", (job["id"], n)):
-            n += 1                                   # a judged round is closed; judging opens the next one
         print(nq_live.render_announcement(db, job["id"], n, colour=nq_live.use_colour(shown_to)), file=shown_to,
               flush=True)
         v = nq.run_independent(db, job["id"], settings, runners, test_cmd=args.test_cmd, log=log)
@@ -534,6 +532,12 @@ def cmd_nickquisition(args) -> int:
                        timeout=settings.nq_timeout, retry_failed=args.retry_failed, log=log, settings=settings)
     elif args.action == "show":
         rnd = nq._round(db, job["id"], args.round)
+        if not nq.publication_ready(db, job['id'], rnd['round']):
+            print(f"Round {rnd['round']}: private submissions remain sealed.")
+            for member in nq.MEMBERS:
+                submitted = member in nq.ballots(db, job['id'], rnd['round'])
+                print(f"{nq.NAMES[member]}: {'submitted' if submitted else 'pending'}")
+            return EXIT_OK
         for m, b in nq.ballots(db, job["id"], rnd["round"]).items():
             print(f"{nq.NAMES[m]:<13} {('INVALID' if not b['valid'] else b['vote']):<8} model={b['model']} "
                   f"source={b['source']} hash={b['record_sha256'][:12]}")
@@ -547,8 +551,15 @@ def cmd_nickquisition(args) -> int:
         latest = db.one('SELECT report_path FROM nq_verdicts WHERE job_id=? AND round=? ORDER BY id DESC LIMIT 1', (job['id'], rnd['round']))
         v["report"] = latest['report_path'] if latest else str(Path(rnd["evidence_path"]).parent / "verdict.md")
     nq_live.print_panel(db, job["id"], v.get("round"), stream=shown_to)   # only once the verdict is recorded
+    public = nq.public_verdict(db, job['id'], v)
+    if public['sealed']:
+        if args.json:
+            print(json.dumps(public, indent=2))
+        else:
+            print(f"THE NICKQUISITION VERDICT: {v['verdict']} — private submissions remain sealed.  job {job['id']} round {v['round']}")
+        return {"APPROVED": EXIT_OK, "REJECTED": 2, "BLOCKED": 2, "INCOMPLETE": EXIT_INSUFFICIENT}.get(v['verdict'], EXIT_ERR)
     if args.json:
-        print(json.dumps(v, indent=2, default=str))
+        print(json.dumps(public, indent=2, default=str))
     else:
         print(f"THE NICKQUISITION VERDICT: {v['verdict']} ({v['tally']})  job {job['id']} round {v['round']}")
         for m in nq.MEMBERS:
@@ -890,7 +901,12 @@ def cmd_dev(args) -> int:
         if r["status"] == "awaiting-judgment":
             print("AWAITING_JUDGMENT: no verdict yet; The Nickquisition is blocked by the billing gate")
             return EXIT_AWAITING
-        print(f"VERDICT: {r['verdict']} ({r['tally']})  PLAN: {r['status']}  REPORT: {r['report']}")
+        from . import nickquisition as nq
+        rnd = nq.current_round(db, r['job'])
+        if rnd and nq.publication_ready(db, r['job'], rnd['round']):
+            print(f"VERDICT: {r['verdict']} ({r['tally']})  PLAN: {r['status']}  REPORT: {r['report']}")
+        else:
+            print(f"VERDICT: {r['verdict']}  PLAN: {r['status']}  Private submissions remain sealed.")
         return EXIT_OK if r["status"] == "complete" else EXIT_INSUFFICIENT
     if args.action == "status":
         print(dev.status_report(db, plan["id"]))

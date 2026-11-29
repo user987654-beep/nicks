@@ -103,7 +103,13 @@ def _parent(db, plan_id, job_id):
     if not inherited:
         raise dev.DevError('rejected judgment has no attributable outstanding blockers')
     report, _ = nq.render_report(db, job['id'], rnd, verdict)
-    archived = Path(rnd['evidence_path']).parent / 'verdict.md'
+    # Peer rounds retain numbered verdict snapshots. Resolve the registered
+    # original rather than inventing an alias or overwriting earlier failures.
+    recorded = db.one('SELECT * FROM nq_verdicts WHERE job_id=? AND round=? ORDER BY id DESC LIMIT 1',
+                      (job['id'], rnd['round']))
+    if not recorded or not nq.publication_ready(db, job['id'], rnd['round']):
+        raise dev.DevError('parent judgment lacks a matching verified registered report')
+    archived = Path(recorded['report_path'])
     # Reports use fresh collision-resistant framing tokens. Compare the content
     # after removing ONLY these generated boundary tokens, then retain originals.
     unframe = lambda s: re.sub(r'(?m)^(<<<[^\n]* (?:BEGIN|END)) [0-9a-f]{16}(>>>)$', r'\1\2', s)

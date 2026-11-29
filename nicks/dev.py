@@ -1913,8 +1913,11 @@ def conclude(db, plan_ref: str) -> dict:
         status = "stale-review"                # the plan changed after the review: judge the current state again
     dest = Path(plan["dir"]) / "verdict"
     dest.mkdir(exist_ok=True)
+    dest.chmod(0o700)  # raw judicial archives may include sealed, incomplete submissions
     shutil.copyfile(v["report_path"], dest / f"{job_id}-r{v['round']}-verdict.md")
     shutil.copyfile(v["json_path"], dest / f"{job_id}-r{v['round']}-verdict.json")
+    for suffix in ('md', 'json'):
+        (dest / f"{job_id}-r{v['round']}-verdict.{suffix}").chmod(0o600)
     detail = dict(plan.get("detail") or {}, verdict={"job": job_id, "round": v["round"], "verdict": v["verdict"],
                                                     "tally": v["tally"], "report": v["report_path"],
                                                     "reviewed_head": reviewed_head})
@@ -1926,8 +1929,10 @@ def conclude(db, plan_ref: str) -> dict:
         report.write(db, plan["id"])
     except Exception as exc:                   # reporting never changes or blocks the verdict
         _log(f"report not written: {type(exc).__name__}: {exc}")
-    return {"plan": plan["id"], "status": status, "verdict": v["verdict"], "tally": v["tally"], "job": job_id,
-            "report": v["report_path"]}
+    from .nickquisition import publication_ready
+    released = publication_ready(db, job_id, v['round'])
+    return {"plan": plan["id"], "status": status, "verdict": v["verdict"], "tally": v["tally"] if released else None,
+            "job": job_id, "report": v["report_path"] if released else None, "sealed": not released}
 
 
 def status_report(db, plan_ref: str | None = None) -> str:

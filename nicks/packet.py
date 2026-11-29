@@ -30,6 +30,7 @@ def _cell(s) -> str:
 
 
 def write_packet(db, job_id: str, settings: Settings) -> Path:
+    from .nickquisition import public_runs
     job = db.get_job(job_id)
     snap, summ, params = job["snapshot"], job.get("summary") or {}, job["params"]
     attempts = db.attempts(job_id)
@@ -253,7 +254,7 @@ def write_packet(db, job_id: str, settings: Settings) -> Path:
         ],
         "attempts": attempts,
         "execution_policy": ep,
-        "adversary_runs": db.adversary_runs(job_id),
+        "adversary_runs": public_runs(db, job_id),
         "neutral_selections": db.neutral_selections(job_id),
     }
     (d / "packet.json").write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")

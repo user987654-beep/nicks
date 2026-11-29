@@ -241,11 +241,16 @@ Context:
 
 def frozen_neutral_prompt(job: dict, settings) -> tuple[str, list[str]]:
     """Built once per job and stored, so every attempt and provider gets the byte-identical blind prompt."""
+    from .judicial_protocol import load
+    cfg = load(job)
     d = job_dir(job["id"]) / "neutral"
     p, n = d / "prompt.txt", d / "prompt-notes.json"
     if p.exists():
-        return p.read_bytes().decode("utf-8"), json.loads(n.read_text()) if n.exists() else []
-    prompt, notes = build_neutral_prompt(job, settings)
+        text = p.read_bytes().decode('utf-8')
+        if cfg and text != cfg['neutral_review']:
+            raise ValueError('frozen Neutral prompt differs from registered instructions')
+        return text, json.loads(n.read_text()) if n.exists() else []
+    prompt, notes = ((cfg['neutral_review'], []) if cfg else build_neutral_prompt(job, settings))
     d.mkdir(parents=True, exist_ok=True)
     p.write_text(prompt, encoding="utf-8")
     n.write_text(json.dumps(notes))

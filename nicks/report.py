@@ -233,7 +233,9 @@ def collect_job(db, job: dict, root: Path) -> dict:
     for r in db.all("SELECT * FROM nq_rounds WHERE job_id=? ORDER BY round", (jid,)):
         ballots = {b["member"]: b for b in db.all("SELECT * FROM nq_ballots WHERE job_id=? AND round=?", (jid, r["round"]))}
         verdict = db.one("SELECT * FROM nq_verdicts WHERE job_id=? AND round=? ORDER BY id DESC LIMIT 1", (jid, r["round"]))
-        rounds.append({"round": r["round"], "artifact": r["artifact"], "gates": _json(r["gates"], {}),
+        from .nickquisition import publication_ready
+        released = publication_ready(db, jid, r['round'])
+        rounds.append({"released": released, "round": r["round"], "artifact": r["artifact"], "gates": _json(r["gates"], {}),
                        "evidence": r["evidence_path"], "opened_at": r["opened_at"], "ballots": ballots,
                        "verdict": dict(verdict, detail=_json(verdict["detail"], {})) if verdict else None})
     return {"job": job, "params": params, "summary": summary, "slots": slots, "attempts": attempts,
@@ -379,6 +381,8 @@ def _summary_plan(data: dict) -> list[str]:
                     judges.append(f"{JUDGES[m][1]}: {b['model']}")
     host_models = sorted({h.get("model_actual") or h.get("model_requested") for h in data["host"]} - {None})
     jobs = ", ".join("`" + r["job"]["id"] + "`" for r in data["reviews"])
+    if any(not rnd.get('released') for r in data['reviews'] for rnd in r['rounds']):
+        verdict = {}  # an ordinary plan summary must not expose a partial tally
     outcome = (f"**{verdict['verdict']}** ({verdict.get('tally')}) by The Nickquisition" if verdict.get("verdict")
                else "not judged yet" if status not in TERMINAL else status)
     L = [f"# 🏛️ Council of Nicks report — `{plan['id']}`", ""]
@@ -583,6 +587,16 @@ def _judge(member: str, b: dict | None, runs: list, draws: list, jd: dict) -> li
         L += [f"<details><summary>{title} · {esc(done[-1].get('model'))}"
               + (" (excerpt)" if cut else "") + "</summary>", "", quote(part + (" …" if cut else "")),
               "", f"Full text: `{_rel(Path(done[-1]['dir']) / 'response.txt', jd['root'])}`", "", "</details>", ""]
+    if b.get('peer_packet_sha256'):
+        L += ['Shared peer packet SHA256: `'+b['peer_packet_sha256']+'`.',
+              'Final-only allegations have not received a subsequent peer reply in this round. '
+              'Delivery is not reproduction evidence; annotations are attributed, not additional votes.', '']
+        final = next((r for r in runs if r['id']==b.get('vote_run')), None)
+        for title, path in [('Shared deliberation', b.get('deliberation')),
+                            ('Private final response and ballot (now released)', str(Path(final['dir'])/'response.txt') if final else None)]:
+            if path:
+                L += ['<details><summary>'+title+'</summary>', '', quote(read(path) or '(original unavailable)'),
+                      '', 'Original: `'+_rel(path,jd['root'])+'`', '', '</details>', '']
     if b.get("deliberation"):
         L += [f"Deliberation: `{_rel(b['deliberation'], jd['root'])}`", ""]
     return L
@@ -598,6 +612,10 @@ def _nickquisition(jd: dict) -> list[str]:
         g = rnd["gates"] or {}
         L += [f"Three judges, one identical evidence package, artifact `{rnd['artifact'][:16]}…`. "
               f"Objective gate: **{g.get('status', '—')}**" + (f" — {esc(g.get('summary'))}" if g.get("summary") else "") + ".", ""]
+        if not rnd.get('released'):
+            L += ['Private submissions remain sealed until every member has a terminal immutable submission and a matching verified verdict.',
+                  'Recorded status: '+str(v.get('verdict') or 'pending')+'. No partial tally or private response is published.', '']
+            continue
         L += ["| | Judge | Model | Vote |", "|---|---|---|---|"]
         for m in ("good", "evil", "neutral"):
             b = rnd["ballots"].get(m)

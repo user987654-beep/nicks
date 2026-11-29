@@ -2,10 +2,10 @@
 
 Two moments, both built only from what the journal recorded (no model call, nothing paraphrased):
 
-* the *announcement*, when a judging round opens (the Council's blind reviews and reconciliation have passed the
-  gate). It names the round and the objective gate and shows no ballot;
-* the *panel*, once the orchestrator has recorded the round's verdict. A verdict exists only after every
-  required ballot is locked, so no judge's vote or justification is ever shown before all are cast.
+* the *announcement*, when judging starts or resumes. It names the round and objective gate without claiming
+  Council coverage: admission can also use an explicitly recorded review/reconciliation exception;
+* the *panel*, after every member has an immutable submission and a matching verified verdict. An incomplete
+  verdict alone does not release private votes or justifications.
 
 `render_panel` reuses the report collector (nicks/report.py) and its redaction. `Watcher` is used by
 `nicks dev deliver` to show both moments in the user's terminal while the delivery host is still working; it
@@ -68,9 +68,9 @@ def render_announcement(db, job_id: str, rnd: int, colour: bool = False) -> str:
     bar = "═" * WIDTH
     return "\n".join([
         "", s(bar, "bold"), s(f" ⚖️  THE NICKQUISITION CONVENES — job {job_id}, round {rnd}", "bold"), s(bar, "bold"),
-        " The Council's blind reviews and reconciliation are complete. Three judges now deliberate",
+        " Three judges assess the recorded evidence",
         " independently: 😇 Good Nick, 😈 Evil Nick and 😐 Neutral Nick. Ballots stay sealed until",
-        " every vote is locked.",
+        " every submission is locked and its verdict is verified.",
         f" Objective gate: {str(gates.get('status', '—')).upper()}" + (f" — {gates['summary']}" if gates.get("summary") else ""),
         ""])
 
@@ -83,6 +83,8 @@ def render_panel(db, job_id: str, rnd: int | None = None, colour: bool = False) 
     if not rounds or not rounds[-1]["verdict"]:
         return ""
     r = rounds[-1]
+    if not r.get("released"):
+        return ""
     v, det = r["verdict"], r["verdict"]["detail"] or {}
     votes, dissent = det.get("votes") or {}, det.get("dissent") or []
     dissenters = set(dissent) | {m for m, x in votes.items() if det.get("majority_vote") and x != det["majority_vote"]}

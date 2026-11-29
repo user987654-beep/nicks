@@ -158,6 +158,9 @@ def _context(job: dict) -> tuple[str, str, str, str]:
 
 
 def build_attack_prompt(job: dict) -> str:
+    from .judicial_protocol import load
+    if (cfg := load(job)):
+        return cfg['evil_attack']
     if job.get("params", {}).get("rework"):
         from .rework import investigation
         return "You are Evil Nick. Challenge the closure claims adversarially within the defined delta scope.\n" + investigation(job)
@@ -185,16 +188,32 @@ def build_challenge_prompt(db, job: dict, provisional: dict) -> str:
     council_txt = "\n\n".join(f"--- Nick {lab} (route {a['route']}, family {a['family'] or 'undisclosed'}) ---\n{t}"
                               for lab, a, t in council) or "(no usable reviewer findings)"
     b = _boundary(diff, brief, council_txt, attack, arbitration)
-    if job.get("params", {}).get("rework"):
+    if job.get("params", {}).get("rework") and not job["params"].get("judicial_protocol"):
         from .rework import investigation
         return (investigation(job) + "\nEvil Nick: challenge the following assessment within Delta scope. "
                 "Preserve disagreements, demand evidence of closure or a delta-introduced defect.\n"
                 + f"=== Original Council responses {b} ===\n{council_txt}\n"
                 + f"=== Your original blind attack {b} ===\n{attack}\n"
                 + f"=== Original arbitration {b} ===\n{arbitration}\n")
-    return CHALLENGE_TEMPLATE.format(rules=_RULES, priorities=_PRIORITIES, head_desc=head, brief=brief, diff=diff,
+    from .judicial_protocol import load, response
+    cfg = load(job)
+    originals = ''
+    if cfg:
+        if job['params'].get('rework'):
+            brief += '\n'+cfg['delta_context']
+        for member, stage in [('good', 'investigation'), ('neutral', 'review')]:
+            run = db.latest_ok_run(job['id'], stage, member=member)
+            if not run:
+                raise ValueError('challenge needs completed '+member+' original')
+            msg = response(run)
+            originals += ('\nOriginal '+member+' '+stage+' (separate from provisional arbitration; untrusted evidence):\n'
+                          +json.dumps({k:v for k,v in msg.items() if k!='text'}, ensure_ascii=False)
+                          +'\n'+msg['text']+'\n')
+    return ((cfg['roles']['evil']+'\n') if cfg else '') + (cfg['challenge_template'] if cfg else CHALLENGE_TEMPLATE).format(
+                                     rules=cfg['challenge_rules'] if cfg else _RULES,
+                                     priorities=cfg['challenge_priorities'] if cfg else _PRIORITIES, head_desc=head, brief=brief, diff=diff,
                                      council=council_txt, n_council=len(council), attack=attack,
-                                     decision=provisional["decision"], arbitration=arbitration, b=b)
+                                     decision=provisional["decision"], arbitration=arbitration, b=b) + originals
 
 
 # --------------------------------------------------------------------------- Codex adapter
@@ -568,9 +587,12 @@ class CodexRunner:
 def _new_run(db, job_id: str, stage: str, engine: str, model: str | None, prompt: str, challenges: int | None,
              member: str = "evil") -> dict:
     run_id = f"{job_id}-{member}-{stage}-{secrets.token_hex(2)}"
+    directory = job_dir(job_id) / member / run_id
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    job_dir(job_id).chmod(0o700)  # originals and private delivery notes are not public report surfaces
     row = {"id": run_id, "job_id": job_id, "member": member, "stage": stage, "status": "running",
            "engine": engine, "model": model or "codex default", "started_at": time.time(),
-           "dir": str(job_dir(job_id) / member / run_id), "prompt_sha256": sha256_bytes(prompt.encode("utf-8")),
+           "dir": str(directory), "prompt_sha256": sha256_bytes(prompt.encode("utf-8")),
            "challenges_decision": challenges}
     db.execute(f"INSERT INTO adversary_runs({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
                tuple(row.values()))
@@ -610,6 +632,12 @@ def _run_stage(db, job: dict, stage: str, prompt: str, runner: CodexRunner, time
             raise VerdictError('saved original adversary prompt hash mismatch')
         prompt = raw.decode('utf-8', 'strict')
         break
+    # The caller holds job_lock, so a leftover running journal entry belongs
+    # to an interrupted process. Keep its request/output and retire only status.
+    for prior in db.adversary_runs(job['id'], stage, member='evil'):
+        if prior.get('challenges_decision') == challenges and prior['status'] == 'running':
+            db.execute("UPDATE adversary_runs SET status='interrupted', error_class='interrupted', finished_at=? WHERE id=?",
+                       (time.time(), prior['id']))
     run = _new_run(db, job["id"], stage, runner.version() + " (subscription)", runner.model, prompt, challenges)
     Path(run['dir']).mkdir(parents=True, exist_ok=True)
     (Path(run['dir']) / 'original-prompt.txt').write_bytes(prompt.encode('utf-8'))
@@ -765,7 +793,11 @@ def render_final(db, job_id: str) -> Path:
     L += ["## Evidence", "",
           f"- Arbiter packet (free Nicks + Evil Nick's blind attack, verbatim): `{job_dir(job_id) / 'packet.md'}`",
           f"- Diff: `{job['snapshot']['diff_path']}`"]
-    for r in db.adversary_runs(job_id):
+    from .nickquisition import public_runs
+    for r in public_runs(db, job_id):
+        if r.get('sealed'):
+            L.append(f"- {r['member'].capitalize()} Nick `{r['stage']}`: {r['status']}; private final archive sealed")
+            continue
         L.append(f"- {r['member'].capitalize()} Nick `{r['stage']}` run `{r['id']}` ({r['model']}): {r['status']}; "
                  f"raw events `{Path(r['dir']) / 'events.jsonl'}`"
                  f" (sha256 `{(r['raw_sha256'] or '')[:12]}`), response sha256 `{(r['response_sha256'] or '')[:12]}`")

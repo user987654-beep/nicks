@@ -183,6 +183,22 @@ CREATE TRIGGER IF NOT EXISTS nq_evidence_immutable_update BEFORE UPDATE ON nq_ev
 BEGIN SELECT RAISE(ABORT, 'Evidence manifests are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS nq_evidence_immutable_delete BEFORE DELETE ON nq_evidence_bundles
 BEGIN SELECT RAISE(ABORT, 'Evidence manifests are immutable'); END;
+CREATE TABLE IF NOT EXISTS nq_protocols (
+    job_id TEXT PRIMARY KEY, body TEXT NOT NULL, sha256 TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS nq_protocols_immutable_update BEFORE UPDATE ON nq_protocols
+BEGIN SELECT RAISE(ABORT, 'Judicial protocols are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS nq_protocols_immutable_delete BEFORE DELETE ON nq_protocols
+BEGIN SELECT RAISE(ABORT, 'Judicial protocols are immutable'); END;
+CREATE TABLE IF NOT EXISTS nq_peer_packets (
+    job_id TEXT NOT NULL, round INTEGER NOT NULL, artifact TEXT NOT NULL,
+    path TEXT NOT NULL, body TEXT NOT NULL, sha256 TEXT NOT NULL, manifest_sha256 TEXT NOT NULL,
+    PRIMARY KEY(job_id, round)
+);
+CREATE TRIGGER IF NOT EXISTS nq_peers_immutable_update BEFORE UPDATE ON nq_peer_packets
+BEGIN SELECT RAISE(ABORT, 'Peer packets are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS nq_peers_immutable_delete BEFORE DELETE ON nq_peer_packets
+BEGIN SELECT RAISE(ABORT, 'Peer packets are immutable'); END;
 CREATE TABLE IF NOT EXISTS nq_verdicts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id      TEXT NOT NULL,
@@ -292,9 +308,13 @@ class DB:
             bcols = {r[1] for r in self.conn.execute("PRAGMA table_info(nq_ballots)")}
             if "parser" not in bcols:           # V1D.1: which ballot parser judged the raw output (NULL = legacy regex)
                 self.conn.execute("ALTER TABLE nq_ballots ADD COLUMN parser TEXT")
-            for column in ('delivery_sha256', 'manifest_sha256'):
+            for column in ('delivery_sha256', 'manifest_sha256', 'peer_packet_sha256'):
                 if column not in bcols:
                     self.conn.execute(f"ALTER TABLE nq_ballots ADD COLUMN {column} TEXT")
+            vcols = {r[1] for r in self.conn.execute("PRAGMA table_info(nq_verdicts)")}
+            for column in ('report_sha256', 'json_sha256'):
+                if column not in vcols:
+                    self.conn.execute(f"ALTER TABLE nq_verdicts ADD COLUMN {column} TEXT")
 
     # -- Development Engine ------------------------------------------------------------
     def dev_plan(self, plan_id: str) -> dict | None:

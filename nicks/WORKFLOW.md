@@ -11,9 +11,39 @@ Profile exclusions apply to planning, critics, workers and judges; host choice n
 
 For a complete independent judicial run use `nicks nickquisition run <job> --test-cmd "..."`.
 Python runs Good's own investigation, Evil's blind attack, Neutral's blind review, the challenge,
-then separate deliberations and ballots. Resume with the same command; inspect with `show` and `verdict`.
+then three deliberations, an all-deliberations barrier, and three private peer-response/ballot calls.
+Resume with the same command; inspect with `show` and `verdict`.
 This is also available from Claude Code. The interactive Good Nick protocol below remains compatible.
 Never submit Evil's or Neutral's ballot yourself. Report actual models and reduced provider/model diversity.
+
+New automated jobs bind the effective role and phase instructions before their first judicial invocation.
+Good is constructive and firm; Evil cross-examines claims and concedes when disproved; Neutral tests whether
+the acceptance conditions permit shipment. No role has a predetermined vote. The first three investigations
+remain blind. Evil's existing challenge then receives the completed Good and Neutral originals, separately
+from Good's provisional arbitration. Each deliberation answers identifiable claims from that shared evidence.
+
+Only after all three deliberations complete does the engine freeze one attributed, hashed final peer packet.
+All final judges receive the same packet, with their own instructions and private delivery notes separate.
+Each final call answers material peer claims and submits its ballot privately. Early final responses never
+enter another judge's input. Final-only allegations receive no subsequent peer reply in this round; they
+remain subject to ordinary ballot validity and the existing 2-of-3 rule. There is no automatic extra round.
+This uses ten successful normal inline calls. Bounded delivery, native retries and refusal fallback can use
+more invocations; their existing limits and model selection policy still apply.
+
+Resume reuses bound instructions, completed originals, accepted delivery receipts, the immutable peer packet
+and locked submissions. Legacy jobs keep their legacy schedule and prompts. If an original legacy prompt is
+missing or altered, continuation fails explicitly; restore its original archive/runtime or start a separate
+fresh job. Accepted evidence is never rewritten to migrate it. A completed-round resume makes no model calls
+and announces that existing round.
+
+Ordinary show, verdict, panels, reports and statistics withhold private responses, partial tallies and raw
+verdict links until every member has an immutable artifact-matching submission and a verified verdict bound
+to those exact submission hashes. An invalid immutable submission is terminal but uncounted: three such
+terminal submissions may release an INCOMPLETE result; missing or failed executions keep it sealed. Raw
+archives remain private. Released reports quote the actual exchanges, with attribution, hashes, model and
+fallback information. Matching votes do not establish agreement on every finding. Delivery receipts prove
+delivery and integrity, not command execution or correctness. Optional component/disposition notes remain
+the judge's attributed statements; missing annotations are not inferred and legacy R-/D- identities stay intact.
 
 For automated planning use `nicks dev plan --architect --repo <repo> --request "..."`.
 It uses these same instructions and the existing validator. Alternatively, the host can inspect the repository
@@ -65,8 +95,9 @@ NICKS_HOME=/path/to/child/engine nicks nickquisition verdict DELTA_JOB --json
 NICKS_HOME=/path/to/child/engine nicks dev rework CHILD_PLAN --from DELTA_JOB --subscriptions codex-only --mode restricted --max-seconds 3600
 ```
 
-`show` lists ballots, original justifications and paths to deliberations; `verdict` checks the saved evidence
-without new inference and prints the report path. Read that report's blocking findings before authorizing
+After the publication boundary, `show` lists ballots, original justifications and paths to deliberations;
+`verdict` checks the saved evidence without new inference and prints the report path. Before that boundary,
+they show sealed status only. Read the released report's blocking findings before authorizing
 rework. `dev deliver`/`dev rework` exit successfully for a **completed** workflow, including a legitimate
 REJECT; inspect `verdict.verdict` separately from `complete_workflow`. `nickquisition verdict` returns 2 for
 REJECTED. Keep every parent and child journal: the next cycle uses the latest rejected child's state and IDs,
