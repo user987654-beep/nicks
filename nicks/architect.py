@@ -66,27 +66,32 @@ def durable_state():
     return state
 
 
+def delivery_location(repo, request, experiment_note=None):
+    """The existing durable identity, also used to locate native child recovery."""
+    import hashlib
+    root = dev._repo_root(repo)
+    identity = {'repository': str(root), 'baseline': dev._resolve(root, 'HEAD'), 'request': request}
+    if experiment_note:
+        identity['experiment_note'] = experiment_note
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
+    return root, identity, durable_state() / 'hosts' / key
+
+
 def deliver(db, settings, repo, request, max_seconds=None, experiment_note=None):
     """Reserve one durable host per repository/baseline/request; never replay it implicitly.
 
     `experiment_note` is for benchmark configurations only (bench/v2): an explicit, recorded workflow instruction
     appended to the host prompt. Without it the host prompt and identity are exactly the production ones."""
-    import hashlib
     import os
 
     if not request.strip():
         raise dev.PlanError('deliver requires --request or --request-file')
     if max_seconds is not None and not 0 < max_seconds <= 7200:
         raise dev.PlanError('deliver --max-seconds must be positive and at most 7200')
-    state = durable_state()
-    root = dev._repo_root(repo)
-    identity = {'repository': str(root), 'baseline': dev._resolve(root, 'HEAD'), 'request': request}
-    if experiment_note:
-        identity['experiment_note'] = experiment_note
-    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
-    out = state / 'hosts' / key
+    root, identity, out = delivery_location(repo, request, experiment_note)
+    state = out.parent.parent
     out.mkdir(parents=True, exist_ok=True)
-    with dev.plan_lock({'id': 'delivery ' + key, 'dir': str(out)}):
+    with dev.plan_lock({'id': 'delivery ' + out.name, 'dir': str(out)}):
         # Older launchers used random host directories. Do not turn an upgrade
         # into an implicit replay of an existing delivery of the same request.
         for old in (state / 'hosts').iterdir():
@@ -468,6 +473,13 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
                         and not (journal / 'jobs' / plan['review_job'] / 'council-exception.json').exists()
                         and verdict['verdict'] in ('APPROVED', 'REJECTED', 'BLOCKED')
                         and verdict['integrity'] == 'ok' and verdict.get('delivery_integrity', 'ok') == 'ok')
+            from .auto_rework import approved_successor
+            successor = approved_successor(plan)
+            if successor:
+                result['rejected_parent'] = {k: result.get(k) for k in ('engine_state', 'plan', 'job', 'head', 'verdict')}
+                complete = result['complete_workflow']
+                result.update(successor)
+                result['complete_workflow'] = complete and successor['complete_workflow']
         child.conn.close()
     save(out / 'result.json', result)
     return result

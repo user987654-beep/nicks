@@ -20,6 +20,12 @@ from .evidence_delivery import save
 from .evidence_sources import git_path_value
 
 PARSER = 'v3-delta'
+
+
+class RecoveryBlocked(dev.DevError):
+    """The recorded native cycle cannot advance without an explicit user decision."""
+
+
 SCOPE = ('This is a Delta Nickquisition: certify closure of the listed inherited blockers and safety of the '
          'correction delta, NOT the whole project. A blocking finding must be either an inherited blocker '
          'that remains unresolved, identified by its exact ID, or a demonstrable defect introduced by this '
@@ -127,10 +133,20 @@ def rejection(db, job_id, round_=None):
     return verdict, inherited, report
 
 
-def prepare(db, settings, plan_id, job_id, seconds):
+def prepare(db, settings, plan_id, job_id, seconds, *, automatic=None):
     """Freeze one explicitly authorized child of this rejection. No inference here."""
     from .architect import durable_state
-    if os.environ.get('NICKS_DELIVERY_HOST') == '1':
+    reservation = None
+    if automatic is not None:
+        from .auto_rework import accounting
+        entry = accounting(db.dev_plan(plan_id))['scopes'].get('final', {})
+        cycle = entry.get('cycle', {})
+        reservation = cycle.get('contract', {})
+        if (entry.get('used') != 1 or entry.get('limit') != 1 or cycle.get('kind') != 'plan'
+                or cycle.get('sha256') != digest(reservation) or reservation.get('id') != automatic
+                or reservation.get('parent', {}).get('job') != job_id):
+            raise dev.DevError('automatic whole-plan rework lacks its durable final-scope reservation')
+    if os.environ.get('NICKS_DELIVERY_HOST') == '1' and reservation is None:
         raise dev.DevError('another rework cycle requires explicit user authorization outside the delivery host')
     if not 0 < seconds <= 7200:
         raise dev.PlanError('rework --max-seconds must be positive and at most 7200')
@@ -148,6 +164,9 @@ def prepare(db, settings, plan_id, job_id, seconds):
                 raise dev.DevError('authorized rework contract integrity failure')
             if contract['parent']['artifact'] != verdict['artifact'] or contract['seconds'] != seconds:
                 raise dev.DevError('existing rework has a frozen parent/budget; resume it without renewing limits')
+            if reservation is not None and (contract.get('automatic_reservation') != cycle['sha256']
+                    or contract['deadline'] != reservation['deadline']):
+                raise RecoveryBlocked('existing whole-plan child belongs to a different authorization; cannot replace it')
             verify_baseline(contract)
             return contract, {'path': str(path), 'sha256': digest(contract)}
         repo = folder / 'source'
@@ -183,6 +202,12 @@ def prepare(db, settings, plan_id, job_id, seconds):
                     'integration_verify': dev.integration_commands(plan, db),
                     'scope': SCOPE, 'consensus_corrections': 1, 'judicial_corrections': 1,
                     'parent_correction_budget_unchanged': True}
+        if reservation is not None:
+            contract.update(deadline=reservation['deadline'],
+                            automatic_reservation=cycle['sha256'], automatic_limits=reservation['limits'],
+                            original_requirements=deepcopy(reservation['frozen']), test_cmd=reservation['test_cmd'])
+            if reservation['test_cmd']:
+                contract['integration_verify'] = dev._dedupe(contract['integration_verify'] + [reservation['test_cmd']])
         save(path, contract)
         save(folder / 'authorization.json', {'sha256': digest(contract)})
         return contract, {'path': str(path), 'sha256': digest(contract)}
@@ -204,11 +229,11 @@ def nq_round_hash(db, job_id):
     return current_round(db, job_id)['evidence_sha256']
 
 
-def deliver(db, settings, plan_id, job_id, seconds=3600):
-    from .architect import deliver as native_deliver
-    contract, ref = prepare(db, settings, plan_id, job_id, seconds)
+def deliver(db, settings, plan_id, job_id, seconds=3600, *, automatic=None):
+    from .architect import deliver as native_deliver, delivery_location
+    contract, ref = prepare(db, settings, plan_id, job_id, seconds, automatic=automatic)
     result_path = Path(ref['path']).with_name('result.json')
-    if result_path.exists():
+    if result_path.exists() and automatic is None:
         return json.loads(result_path.read_text())
     remaining = contract['deadline'] - time.time()
     if remaining <= 0:
@@ -216,7 +241,24 @@ def deliver(db, settings, plan_id, job_id, seconds=3600):
     child = deepcopy(settings)
     child.rework_context = ref
     child.dev_max_amendments = min(child.dev_max_amendments, 2)
-    request = (SCOPE + '\nThis invocation explicitly authorizes ONE separately budgeted rework cycle. '
+    request = delivery_request(contract)
+    if automatic is not None:
+        _, _, host = delivery_location(contract['repository'], request)
+        # A recorded child is resumed at its native engine stages, never by
+        # replaying an uncertain host/planning invocation or creating a new plan.
+        if (host / 'started.json').exists():
+            result = resume_delivery(host / 'engine', ref, remaining)
+            save(result_path, result)
+            return result
+    result = native_deliver(db, child, contract['repository'], request, remaining)
+    if automatic is not None and not result.get('complete_workflow') and contract['deadline'] > time.time():
+        result = resume_delivery(Path(result['engine_state']), ref, contract['deadline'] - time.time())
+    save(result_path, result)
+    return result
+
+
+def delivery_request(contract):
+    return (SCOPE + '\nThis invocation explicitly authorizes ONE separately budgeted rework cycle. '
                'Start from the rejected implementation below. Do not redesign the feature. Prefer a test-only '
                'correction when the rejection is for missing tests. Strong Architect and existing Evil debate must '
                'plan only remediation; each task must list addressed blocker IDs in a rework_findings array. '
@@ -226,9 +268,187 @@ def deliver(db, settings, plan_id, job_id, seconds=3600):
                'Legacy rejection statements are exact originals: concessions and optional caveats in them are NOT '
                'additional blockers. Preserve every earlier acceptance obligation.\n\n'
                + json.dumps(contract, indent=2, ensure_ascii=False, sort_keys=True))
-    result = native_deliver(db, child, contract['repository'], request, remaining)
-    save(result_path, result)
-    return result
+
+
+def _child_plan(db, contract):
+    plans = [db.dev_plan(r['id']) for r in db.all('SELECT id FROM dev_plans')
+             if (db.dev_plan(r['id'])['detail'].get('rework') or {}).get('id') == contract['id']]
+    if len(plans) != 1:
+        raise RecoveryBlocked('native rework has no unambiguous recorded child plan; no duplicate host inference')
+    plan = plans[0]
+    if plan['detail']['rework'] != contract or plan['base_sha'] != contract['parent']['head']:
+        raise dev.DevError('native child differs from its frozen rework contract')
+    return plan
+
+
+def child_result(engine_state, contract):
+    """Verify native completion from original records, never trust host prose/result flags."""
+    from .db import DB
+    from . import nickquisition as nq
+    state = Path(engine_state)
+    if not (state / 'nicks.db').is_file():
+        raise RecoveryBlocked('native rework has no recorded engine; no duplicate host inference')
+    db = DB(state / 'nicks.db')
+    try:
+        plan = _child_plan(db, contract)
+        result = dict(engine_state=str(state), plan=plan['id'], job=plan['review_job'],
+                      head=plan['head'], status=plan['status'], complete_workflow=False)
+        if not plan['review_job'] or not nq.current_round(db, plan['review_job']):
+            return result
+        job = db.get_job(plan['review_job'])
+        from .auto_rework import metadata
+        if (job['params'].get('rework') != contract or job['snapshot']['head_commit'] != plan['head']
+                or job['params'].get('development') != metadata(db, plan, None)):
+            raise dev.DevError('native final review differs from the corrected plan')
+        v = nq.verify(db, job['id'])
+        result['verdict'] = v
+        if v['integrity'] != 'ok' or v['delivery_integrity'] != 'ok':
+            raise dev.DevError('native correction verdict integrity failure')
+        if v['verdict'] not in ('APPROVED', 'REJECTED', 'BLOCKED') or not nq.publication_ready(db, job['id'], v['round']):
+            return result
+        packet(job)  # checks the actual snapshot, full delta and frozen verification logs
+        integration = dev.review_verification(db, plan, plan['head'])['integration']
+        slots = db.slots(job['id'])
+        ballots = nq.ballots(db, job['id'], v['round'])
+        if (not integration or not integration['passed'] or integration['head'] != plan['head']
+                or not integration['runs'] or any(r['integrity'] != 'verified' for r in integration['runs'])
+                or any(t['status'] not in ('verified', 'superseded') for t in db.dev_tasks(plan['id']))
+                or len(slots) != 3 or any(s['status'] != 'done' for s in slots)
+                or len(ballots) != 3 or any(b['source'] != 'collected-by-orchestrator' for b in ballots.values())
+                or (state / 'jobs' / job['id'] / 'council-exception.json').exists()):
+            raise dev.DevError('native correction lacks complete integration/review evidence')
+        nq.require_council(db, job['id'])
+        if plan['head'] == contract['parent']['head'] or job['snapshot']['head_tree'] == contract['parent']['tree']:
+            raise dev.DevError('native correction did not produce a distinct candidate')
+        result['ready_to_conclude'] = True
+        result['complete_workflow'] = plan['status'] == dev.VERDICT_STATUS[v['verdict']]
+        return result
+    finally:
+        db.close()
+
+
+def resume_child(ref, log=dev._log):
+    """Continue accepted native stages in the child's own process/state, without replanning."""
+    from .config import load_settings
+    from .db import DB
+    from . import auto_rework, nickquisition as nq
+    from .review import new_job_id
+    settings = load_settings()
+    contract = context(settings)
+    if not contract or settings.rework_context != ref:
+        raise dev.DevError('child recovery settings differ from the sealed contract reference')
+    state = state_dir()
+    finished = child_result(state, contract)
+    if finished['complete_workflow']:
+        return finished
+    db = DB(state / 'nicks.db')
+    try:
+        plan = _child_plan(db, contract)
+        # If voting completed just before the host stopped, only native conclusion
+        # is missing. This is safe even after the inference deadline has expired.
+        if finished.get('ready_to_conclude'):
+            dev.conclude(db, plan['id'])
+            return child_result(state, contract)
+        check_deadline(plan)
+        from .policy import restore
+        restore(settings, plan['detail'].get('execution_policy'))
+        for key, value in contract.get('automatic_limits', {}).items():
+            setattr(settings, key, min(getattr(settings, key), value))
+        why = dev.critic_pending(plan) or dev.debate_pending_(plan) or dev.adversarial_pending(plan)
+        if why:
+            raise RecoveryBlocked('native host stopped before required planning stages completed: ' + why)
+        while any(t['status'] not in ('verified', 'superseded') for t in db.dev_tasks(plan['id'])):
+            execution = dev.execute_plan(db, settings, plan['id'], limit(contract, settings.dev_execute_seconds), log=log)
+            plan = db.dev_plan(plan['id'])
+            if any(t['status'] not in ('verified', 'superseded') for t in db.dev_tasks(plan['id'])):
+                # Continue a completed execution slice while the original deadline
+                # permits useful work. Capacity failures and exhausted attempts are
+                # genuine stops, never an excuse to spin or replenish a budget.
+                if (execution['stop'] == 'paused' and contract['deadline'] - time.time() >= 90
+                        and settings.dev_execute_seconds >= 90 and execution['executed']):
+                    continue
+                result = child_result(state, contract)
+                result['reason'] = 'native correction execution stopped: ' + json.dumps(execution)
+                result['intervention'] = (execution['stop'] == 'attempts-exhausted'
+                                          or execution['status'] in ('blocked', 'needs-decomposition'))
+                return result
+        integration = plan['detail'].get('integration', {})
+        if integration.get('head') != plan['head'] or not integration.get('passed'):
+            verified = dev.verify_integration(db, settings, plan)
+            if not verified['passed']:
+                raise RecoveryBlocked('native correction failed final integration verification')
+        with dev.plan_lock(plan):
+            plan = db.dev_plan(plan['id'])
+            gd, wt, head = dev.ensure_state(db, plan)
+            job_id = plan['review_job']
+            if not job_id:
+                # The host may have stopped during its final review before saving
+                # review_job. Recover that exact attributed job, never duplicate it.
+                matches = []
+                for row in db.all('SELECT id FROM jobs'):
+                    job = db.get_job(row['id'])
+                    frozen = job['params'].get('development', {})
+                    if (frozen.get('plan') == plan['id'] and frozen.get('task') is None
+                            and job['snapshot']['head_commit'] == head and job['params'].get('rework') == contract):
+                        matches.append(job['id'])
+                if len(matches) > 1:
+                    raise RecoveryBlocked('multiple native final reviews; recovery needs the original job identity')
+                job_id = matches[0] if matches else new_job_id()
+                db.set_dev_plan(plan['id'], review_job=job_id, status='in-review')
+            cycle = dict(job=job_id, contract=contract, head=head,
+                         verification=dev.review_verification(db, plan, head))
+            auto_rework._review(db, settings, plan, cycle, wt, log, frozen=auto_rework.metadata(db, plan, None))
+            job = db.get_job(job_id)
+            if len(db.slots(job_id)) != 3 or any(s['status'] != 'done' for s in db.slots(job_id)):
+                return child_result(state, contract)
+            auto_rework._reconcile(db, settings, job, contract, Path(plan['dir']) / 'rework-finalization')
+            nq.require_council(db, job_id)
+            auto_rework._judge(db, settings, job, dict(contract, test_cmd=contract.get('test_cmd')), log)
+            dev.conclude(db, plan['id'])
+        return child_result(state, contract)
+    finally:
+        db.close()
+
+
+def resume_delivery(state, ref, seconds):
+    """Use a separate native process so child settings/paths never replace parent state."""
+    from .architect import delivery_location
+    state = Path(state)
+    host = state.parent
+    # A caller can die while its host survives. Honor the launcher's existing
+    # lock and immutable reservation before advancing that host's child stages.
+    with dev.plan_lock({'id': 'delivery ' + host.name, 'dir': str(host)}):
+        contract = json.loads(Path(ref['path']).read_text())
+        if digest(contract) != ref['sha256']:
+            raise dev.DevError('saved whole-plan rework contract changed')
+        _, identity, expected = delivery_location(contract['repository'], delivery_request(contract))
+        started = host / 'started.json'
+        if (host != expected or not started.is_file() or json.loads(started.read_text()) != identity):
+            raise RecoveryBlocked('native host reservation identity mismatch; original cycle retained')
+        return _resume_delivery(state, ref, seconds)
+
+
+def _resume_delivery(state, ref, seconds):
+    import sys
+    import threading
+    from .runner import run_supervised
+    if not (state / 'nicks.db').is_file():
+        raise RecoveryBlocked('native rework stopped before recording a plan; no duplicate host inference')
+    folder = state.parent / 'recovery' / str(time.time_ns())
+    folder.mkdir(parents=True)
+    output = folder / 'result.json'
+    script = ('import json,sys\nfrom pathlib import Path\nfrom nicks.rework import resume_child, RecoveryBlocked\n'
+              'from nicks.evidence_delivery import save\n'
+              'try:\n    result = resume_child(json.loads(sys.argv[1]))\n'
+              'except RecoveryBlocked as exc:\n    result = dict(intervention=True, reason=str(exc))\n'
+              'save(Path(sys.argv[2]), result)\n')
+    env = dict(os.environ, NICKS_HOME=str(state))
+    rc, timed_out, interrupted, _ = run_supervised(
+        [sys.executable, '-c', script, json.dumps(ref), str(output)], Path(__file__).resolve().parent.parent,
+        env, '', folder / 'stdout.log', folder / 'stderr.log', seconds, None, set(), threading.Lock())
+    if rc or timed_out or interrupted or not output.is_file():
+        raise dev.DevError('native child recovery incomplete; original stages retained at '+str(folder))
+    return json.loads(output.read_text())
 
 
 def validate_plan(settings, root, base, manifest, debate):
@@ -287,7 +507,10 @@ def brief(value):
     return (SCOPE + '\nParent rejected commit/tree: ' + value['parent']['head'] + ' / ' + value['parent']['tree']
             + '\nOutstanding inherited rejection statements/findings (verbatim):\n'
             + json.dumps(value['blockers'], indent=2, ensure_ascii=False)
-            + '\nPrevious REJECT verdict, original findings and dissent:\n' + value['previous_verdict'])
+            + '\nPrevious REJECT verdict, original findings and dissent:\n' + value['previous_verdict']
+            + ('\nFrozen original plan requirements (retain all obligations and exclusions):\n'
+               + json.dumps(value['original_requirements'], ensure_ascii=False)
+               if 'original_requirements' in value else ''))
 
 
 def ballot_object(text):

@@ -872,13 +872,18 @@ def cmd_dev(args) -> int:
         return {"verified": EXIT_OK, "needs-decomposition": EXIT_INSUFFICIENT,
                 "blocked": EXIT_INSUFFICIENT}.get(res["status"], EXIT_NONE)
     if args.action == "execute":
-        cycle = plan.get('detail', {}).get('automatic_rework', {}).get('cycle')
+        from .auto_rework import pending_cycle, approved_successor
+        cycle = pending_cycle(plan)
         if cycle and cycle['status'] != 'approved':
             from .auto_rework import after_verdict
             result = after_verdict(db, settings, cycle['contract']['parent']['job'])
             if result['status'] != 'approved':
                 print(json.dumps({'automatic_rework': result}, indent=2))
                 return EXIT_INSUFFICIENT
+        successor = approved_successor(db.dev_plan(plan['id']))
+        if successor:
+            print(json.dumps({'automatic_rework': successor}, indent=2))
+            return EXIT_OK
         res = dev.execute_plan(db, settings, plan["id"], args.max_seconds)
         print(json.dumps(res, indent=2) if args.json else dev.status_report(db, plan["id"]))
         if res["stop"] == "paused" or (res["status"] in ("executing", "planned") and res["stop"] is None and res["pending"]):
@@ -1322,7 +1327,7 @@ def build_parser() -> argparse.ArgumentParser:
     dv.add_argument("--reason", help="amend: why the task is split / added (required, recorded)")
     dv.add_argument("--from", dest="from_job", help="rework: exact concluded rejected review job")
     dv.add_argument("--auto-rework-limit", type=int, choices=(0, 1),
-                    help="plan/deliver: automatic judicial corrections per plan (default 1; 0 disables)")
+                    help="plan/deliver: automatic corrections per task and final review scope (default 1; 0 disables)")
     dv.add_argument("--max-seconds", type=float, help="execute: time budget for this call (default dev_execute_seconds)")
     dv.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"]); dv.add_argument("--mode", choices=["hybrid", "restricted"])
     dv.add_argument("--json", action="store_true")

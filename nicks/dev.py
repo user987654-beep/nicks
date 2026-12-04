@@ -321,7 +321,7 @@ def _create_plan(db, settings, repo, request, manifest, base, debate, directory)
     dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True).stdout
     from .policy import snapshot as policy_snapshot
     req = {"execution_policy": policy_snapshot(settings),
-           "automatic_rework": {"limit": 0 if rework else settings.dev_auto_rework_limit, "used": 0}}
+           "automatic_rework": {"version": 2, "limit": 0 if rework else settings.dev_auto_rework_limit, "scopes": {}}}
     if rework:
         req["rework"] = rework
     if debate:                                             # Stake-Based Design Debate V1 replaces the critic
@@ -1232,6 +1232,12 @@ def _execute(db, settings, plan: dict, task: dict, pool: WorkerPool, log, deadli
         deadline = min(deadline if deadline is not None else float("inf"), value["deadline"])
     tid, spec = task["task_id"], task["spec"]
     prior = db.dev_attempts(plan["id"], tid)
+    attempt_limit = settings.dev_max_attempts
+    if value and value.get('automatic_reservation'):
+        # An automatic whole-plan correction has one durable worker allowance per
+        # child task, including attempts interrupted before their result was saved.
+        attempt_limit = max(0, min(attempt_limit, value['automatic_limits']['dev_max_attempts'])
+                            - sum(a['engine'] != 'integration' for a in prior))
     impl_failures = sum(1 for a in prior if a["failure_kind"] in ("implementation", "scope"))
     if impl_failures >= settings.dev_max_impl_failures:
         return _give_up(db, settings, plan, tid, spec, impl_failures, None, log)
@@ -1242,7 +1248,7 @@ def _execute(db, settings, plan: dict, task: dict, pool: WorkerPool, log, deadli
     secrets_ = _secrets(settings)
     excluded: set[str] = set()
     n = len(prior)
-    for _ in range(settings.dev_max_attempts):
+    for _ in range(attempt_limit):
         if deadline is not None and deadline - time.time() < 90:
             db.set_dev_task(plan["id"], tid, "pending", "paused: this execute call's time budget is used up")
             return _finish(db, plan, tid, "paused", None, log)
@@ -1965,10 +1971,14 @@ def status_report(db, plan_ref: str | None = None) -> str:
                                                           if (plan.get("detail") or {}).get("verdict") else ""))
     automatic = plan.get('detail', {}).get('automatic_rework')
     if automatic:
-        cycle = automatic.get('cycle') or {}
-        L.append(f"automatic rework {automatic['used']}/{automatic['limit']} used"
-                 + (f"; {cycle['status']}; correction job {cycle['job']}" if cycle else '')
-                 + ('; user intervention required' if automatic.get('blocked') else ''))
+        from .auto_rework import accounting
+        ledger = accounting(plan)
+        L.append(f"automatic rework limit {ledger['limit']} per review scope")
+        for scope, entry in ledger['scopes'].items():
+            cycle = entry.get('cycle') or {}
+            L.append(f"  {scope}: {entry['used']}/{entry['limit']} used"
+                     + (f"; {cycle['status']}; correction job {cycle['job']}" if cycle else '')
+                     + ('; user intervention required' if entry.get('blocked') else ''))
     L.append("")
     if (plan.get("detail") or {}).get("awaiting_judgment"):
         L += ["AWAITING_JUDGMENT: " + "; ".join(plan["detail"]["awaiting_judgment"]["blockers"])[:400]]

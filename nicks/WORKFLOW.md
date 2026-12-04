@@ -524,22 +524,31 @@ eligible, run the Nickquisition on the printed job and then `nicks dev conclude`
 **Automatic judicial correction.** New plans pin `dev_auto_rework_limit` (default 1; set 0 in
 configuration or pass `dev plan`/`dev deliver --auto-rework-limit 0` to disable). On a released,
 verified REJECTED verdict, `nickquisition run`/`convene` reserves one correction in the existing
-plan journal. It supports a current `dev review PLAN TASK` inside an unfinished plan and a final
-single-task plan review. The original task scope, requirements, counters and rejection evidence
-remain fixed. Existing Shortys implement the correction; three fresh independent blind reviews,
+plan journal. Each original task and the final plan review independently have one allowance.
+It supports a current `dev review PLAN TASK` inside an unfinished plan and final reviews of
+completed plans with any number of tasks. Task corrections retain their original scope. Final
+corrections dispatch the existing whole-plan `rework` workflow from the exact rejected candidate,
+carrying the actual rejection findings and all original requirements. They may span original tasks.
+Existing Shortys implement the correction; three fresh independent blind reviews,
 Architect reconciliation, engine verification and Delta Nickquisition judge the changed candidate.
 Inspect the separate `automatic_rework` result: the parent verdict remains REJECTED even when
-the correction is approved. Approval permits normal progress; another rejection or exhausted
+the correction is approved. Whole-plan approval identifies the native successor plan, job, engine
+state and integrated commit; the rejected parent remains historical. The engine finishes the
+successor's integration verification and final Delta review before reporting success.
+Approval permits normal progress; another rejection in that scope or an exhausted
 budget requires user intervention. Never add a second judicial amendment yourself.
 
 Resume the same cycle with `nickquisition run PARENT_JOB` or `dev execute PLAN`. The reservation,
-worker allowance and one-hour deadline are durable and cannot be renewed by a restart. Missing
+worker allowances and one-hour deadline are durable and cannot be renewed by a restart. Native
+child recovery reuses its accepted plan, completed tasks, reviews and ballots. A completed approval
+can be adopted after the deadline without new inference. Missing
 reviews, incomplete ballots and delivery failures use existing recovery; they are not new
 substantive rejections. An interrupted reconciliation requires manual recovery from its retained
-response. Do not start a fresh correction to work around it. Legacy jobs without task provenance,
-stale candidates and final multi-task reviews require explicit intervention. Read-only `verdict`
-and `show` never dispatch correction work. `dev rework` remains a separately user-authorized
-whole-plan child workflow; do not invoke it automatically after this allowance is consumed.
+response. A host interruption before an accepted child plan is recorded also needs intervention;
+its inference cannot be replayed. Do not start a fresh correction to work around either case.
+Legacy jobs without development provenance and stale candidates require explicit intervention.
+Read-only `verdict` and `show` never dispatch correction work. Manual `dev rework` remains available
+for a separately user-authorized cycle; do not invoke it after the automatic allowance is consumed.
 
 The engine, not you, enforces isolation, scope, verification, retry budgets, dependency order and the billing
 gate. Never edit the private clones yourself to make a task pass.

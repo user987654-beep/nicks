@@ -1,7 +1,7 @@
-"""One durable judicial correction, using the existing task/review/judgment engines.
+"""One durable correction per task review or final plan review scope.
 
-The reservation belongs to the plan, not a process or review round. No new plan,
-requirement, task ID, or attempt budget is manufactured by a correction.
+Task corrections use the existing task engine. Final corrections use the native
+whole-plan child delivery, retaining the rejected parent and all its requirements.
 """
 from copy import deepcopy
 import json
@@ -18,19 +18,53 @@ def metadata(db, plan, task_id):
             'specs': {t['task_id']: t['spec'] for t in db.dev_tasks(plan['id'])}}
 
 
+def scope_key(task_id):
+    return 'final' if task_id is None else 'task:' + task_id
+
+
+def accounting(plan, default_limit=1):
+    """Read/migrate the original plan-wide ledger without replenishing its cycle."""
+    old = deepcopy(plan.get('detail', {}).get('automatic_rework') or
+                   {'limit': default_limit, 'used': 0})
+    if old.get('version') == 2:
+        return old
+    result = {'version': 2, 'limit': old['limit'], 'scopes': {}, 'legacy': old}
+    if old.get('cycle'):
+        key = scope_key(old['cycle']['contract']['frozen']['task'])
+        result['scopes'][key] = dict(old, scope=key)
+    elif old.get('used') or old.get('blocked'):
+        # A legacy refusal without a cycle did not record its review scope. Keep
+        # real consumed allowances/refusals conservative. The former multi-task
+        # exclusion consumed nothing and is precisely the eligibility bug fixed here.
+        if not (old.get('used', 0) == 0 and
+                (old.get('blocked') or '').startswith('whole-plan rejection has no single frozen task target')):
+            result['legacy_blocked'] = old.get('blocked') or 'legacy automatic rework allowance exhausted'
+    return result
+
+
+def pending_cycle(plan):
+    return next((entry['cycle'] for entry in accounting(plan)['scopes'].values()
+                 if entry.get('cycle', {}).get('status') not in (None, 'approved')), None)
+
+
 def check_progress(plan):
-    ledger = plan.get('detail', {}).get('automatic_rework', {})
-    if ledger.get('blocked'):
-        raise dev.DevError(ledger['blocked'])
-    cycle = ledger.get('cycle') or {}
-    if cycle and cycle.get('status') != 'approved':
+    ledger = accounting(plan)
+    if ledger.get('legacy_blocked'):
+        raise dev.DevError(ledger['legacy_blocked'])
+    for entry in ledger['scopes'].values():
+        if entry.get('blocked'):
+            raise dev.DevError(entry['blocked'])
+    cycle = pending_cycle(plan)
+    if cycle:
         raise dev.DevError('judicial correction pending; resume `nicks nickquisition run '
                            + cycle['contract']['parent']['job'] + '`; ' + cycle.get('reason', ''))
 
 
 def _save(db, plan_id, ledger):
     plan = db.dev_plan(plan_id)
-    db.set_dev_plan(plan_id, detail=dict(plan['detail'], automatic_rework=ledger))
+    root = accounting(plan, ledger['limit'])
+    root['scopes'][ledger['scope']] = deepcopy(ledger)
+    db.set_dev_plan(plan_id, detail=dict(plan['detail'], automatic_rework=root))
 
 
 def _task(db, plan_id, task_id):
@@ -61,14 +95,20 @@ def after_verdict(db, settings, job_id, log=dev._log):
     plan = db.dev_plan(frozen['plan'])
     with dev.plan_lock(plan):
         plan = db.dev_plan(plan['id'])
-        ledger = deepcopy(plan['detail'].get('automatic_rework') or
-                          {'limit': settings.dev_auto_rework_limit, 'used': 0})
+        root = accounting(plan, settings.dev_auto_rework_limit)
+        if root.get('legacy_blocked'):
+            return {'status': 'intervention', 'reason': root['legacy_blocked'], 'job': job_id}
+        key = scope_key(frozen['task'])
+        ledger = deepcopy(root['scopes'].get(key) or {'scope': key, 'limit': root['limit'], 'used': 0})
         _save(db, plan['id'], ledger)  # pin legacy allowance, including zero
         if ledger.get('blocked'):
             return {'status': 'intervention', 'reason': ledger['blocked'], 'job': job_id}
         cycle = ledger.get('cycle')
         if cycle and job_id in (cycle['contract']['parent']['job'], cycle['job']):
             if cycle['status'] in ('approved', 'intervention'):
+                if cycle.get('kind') == 'plan':
+                    _resume_plan(db, settings, plan['id'], ledger, log)
+                    return _public(cycle)
                 if cycle['status'] == 'approved':
                     _approved(db, plan['id'], cycle)
                 elif cycle.get('verdict') in ('REJECTED', 'BLOCKED'):
@@ -78,6 +118,9 @@ def after_verdict(db, settings, job_id, log=dev._log):
             verdict = nq.verify(db, job_id)
             if verdict['verdict'] != 'REJECTED':
                 return None
+            pending = pending_cycle(plan)
+            if pending:
+                return _public(pending)  # finish the already reserved correction before another scope
             verdict, blockers, report = rework.rejection(db, job_id)
             if ledger['used'] >= ledger['limit']:
                 return _block(db, plan['id'], ledger, job_id, 'automatic rework allowance exhausted or disabled')
@@ -86,12 +129,11 @@ def after_verdict(db, settings, job_id, log=dev._log):
             except dev.DevError as exc:
                 return _block(db, plan['id'], ledger, job_id, str(exc))
             tasks = [t for t in db.dev_tasks(plan['id']) if t['status'] != 'superseded']
-            tid = frozen['task'] or (tasks[0]['task_id'] if len(tasks) == 1 else None)
-            if tid is None:
-                return _block(db, plan['id'], ledger, job_id, 'whole-plan rejection has no single frozen task target')
-            task = _task(db, plan['id'], tid)
+            tid = frozen['task']
+            task = _task(db, plan['id'], tid) if tid is not None else None
             snap = job['snapshot']
-            if task['status'] != 'verified' or plan.get('head') != snap['head_commit']:
+            if (not tasks or any(t['status'] != 'verified' for t in ([task] if task else tasks))
+                    or plan.get('head') != snap['head_commit']):
                 return _block(db, plan['id'], ledger, job_id, 'rejected task is stale or unverified')
             gd, _, head = dev.ensure_state(db, plan)
             if dev.g(gd, None, 'rev-parse', head+'^{tree}').strip() != snap['head_tree']:
@@ -108,17 +150,28 @@ def after_verdict(db, settings, job_id, log=dev._log):
                         'obligations': list(frozen['specs'].values()), 'limits': limits,
                         'deadline': min(time.time()+3600, (plan['detail'].get('rework') or {}).get('deadline', float('inf'))),
                         'test_cmd': json.loads(nq.current_round(db, job_id)['gates'] or '{}').get('command')}
-            cycle = {'contract': contract, 'sha256': rework.digest(contract), 'job': new_job_id(),
+            cycle = {'contract': contract, 'sha256': rework.digest(contract), 'job': new_job_id() if task else None,
                      'status': 'reserved', 'task': tid}
+            if task is None:
+                # The native whole-plan workflow owns decomposition and integration
+                # of the successor. Never disguise this rejection as one task.
+                cycle['kind'] = 'plan'
             ledger.update(used=ledger['used']+1, cycle=cycle)
             # Reservation and runnable state change together, before inference.
             with db.tx():
                 _save(db, plan['id'], ledger)
-                db.set_dev_task(plan['id'], tid, 'pending', 'one reserved automatic judicial correction')
+                if task is not None:
+                    db.set_dev_task(plan['id'], tid, 'pending', 'one reserved automatic judicial correction')
             dev._event(plan, 'automatic-rework-reserved', task=tid, parent=job_id, job=cycle['job'])
         try:
-            _resume(db, settings, plan['id'], ledger, log)
+            if cycle.get('kind') == 'plan':
+                _resume_plan(db, settings, plan['id'], ledger, log)
+            else:
+                _resume(db, settings, plan['id'], ledger, log)
         except (Exception, KeyboardInterrupt) as exc:
+            if isinstance(exc, rework.RecoveryBlocked):
+                _stop(db, plan['id'], ledger, str(exc))
+                return _public(cycle)
             if isinstance(exc, Exception) and cycle['status'] == 'approved':
                 cycle['status'] = 'judging'
             cycle['reason'] = f'{type(exc).__name__}: {exc}'
@@ -130,7 +183,102 @@ def after_verdict(db, settings, job_id, log=dev._log):
 
 
 def _public(cycle):
-    return {k: cycle[k] for k in ('status', 'job', 'task', 'reason', 'verdict') if k in cycle}
+    keys = ('status', 'job', 'task', 'reason', 'verdict')
+    if cycle.get('kind') == 'plan':
+        keys += ('plan', 'engine_state', 'head')
+    return {k: cycle[k] for k in keys if k in cycle}
+
+
+def _resume_plan(db, settings, plan_id, ledger, log):
+    """Follow the native successor through full integration and final Delta review."""
+    cycle, plan = ledger['cycle'], db.dev_plan(plan_id)
+    c = cycle['contract']
+    if rework.digest(c) != cycle['sha256']:
+        raise dev.DevError('automatic correction contract integrity failure')
+    _unchanged(db, plan, c['frozen'])
+    v, blockers, report = rework.rejection(db, c['parent']['job'], c['parent']['round'])
+    if (v['artifact'] != c['parent']['artifact'] or blockers != c['blockers'] or report != c['previous_verdict']):
+        raise dev.DevError('original rejection evidence changed')
+    if plan['review_job'] != c['parent']['job'] or plan['head'] != c['parent']['head']:
+        raise dev.DevError('final rework parent no longer matches the reviewed plan')
+    if plan['status'] != 'rejected':
+        dev.conclude(db, plan_id)  # the native whole-plan entry point requires a concluded parent
+    from .policy import restore
+    s = restore(deepcopy(settings), plan['detail'].get('execution_policy'))
+    for key, value in c['limits'].items():
+        setattr(s, key, min(getattr(s, key), value))
+    if cycle['status'] == 'intervention' and not cycle.get('verdict'):
+        return
+    if cycle.get('child_contract'):
+        ref = cycle['child_contract']
+        child_contract = json.loads(Path(ref['path']).read_text())
+        if rework.digest(child_contract) != ref['sha256']:
+            raise dev.DevError('saved whole-plan rework contract changed')
+        if cycle.get('engine_state') and (Path(cycle['engine_state']) / 'nicks.db').is_file():
+            result = rework.child_result(cycle['engine_state'], child_contract)
+            if result['complete_workflow']:
+                return _adopt_plan_result(db, plan_id, ledger, result)
+            if result.get('ready_to_conclude'):
+                # No inference remains. Finalize native bookkeeping even if the
+                # original inference deadline elapsed while the caller was down.
+                result = rework.resume_delivery(cycle['engine_state'], ref, 60)
+                if result['complete_workflow']:
+                    return _adopt_plan_result(db, plan_id, ledger, result)
+        if cycle['status'] == 'intervention':
+            return  # an exhausted cycle never reserves another delivery
+    if time.time() >= c['deadline']:
+        return _stop(db, plan_id, ledger, 'automatic correction deadline exhausted')
+    child_contract, ref = rework.prepare(db, s, plan_id, c['parent']['job'], 3600, automatic=c['id'])
+    from .architect import delivery_location
+    _, _, host = delivery_location(child_contract['repository'], rework.delivery_request(child_contract))
+    cycle.update(child_contract=ref, engine_state=str(host / 'engine'), status='delivering')
+    _save(db, plan_id, ledger)
+    result = rework.deliver(db, s, plan_id, c['parent']['job'], 3600, automatic=c['id'])
+    if result.get('engine_state'):
+        cycle['engine_state'] = result['engine_state']
+        _save(db, plan_id, ledger)  # durable successor before adopting its verified outcome
+        result.update(rework.child_result(result['engine_state'], child_contract))
+    if not result.get('complete_workflow'):
+        if result.get('intervention'):
+            return _stop(db, plan_id, ledger, result['reason'])
+        if time.time() >= c['deadline']:
+            return _stop(db, plan_id, ledger, 'automatic correction deadline exhausted')
+        cycle['reason'] = result.get('reason') or 'whole-plan correction incomplete; resume the same native child'
+        _save(db, plan_id, ledger)
+        return
+    _adopt_plan_result(db, plan_id, ledger, result)
+
+
+def _adopt_plan_result(db, plan_id, ledger, result):
+    """Select an already integrated/reviewed native successor; retain the rejected parent."""
+    cycle = ledger['cycle']
+    for key in ('plan', 'job', 'engine_state', 'head'):
+        if cycle.get(key) is not None and cycle[key] != result[key]:
+            raise dev.DevError('whole-plan correction identity changed after adoption')
+        cycle[key] = result[key]
+    cycle['verdict'] = result['verdict']['verdict']
+    if cycle['verdict'] == 'APPROVED':
+        cycle.update(status='approved', reason='native corrected plan integrated, verified and approved')
+        _save(db, plan_id, ledger)
+    else:
+        _stop(db, plan_id, ledger, 'correction verdict '+cycle['verdict']+'; no second automatic correction')
+
+
+def approved_successor(plan):
+    """Delivery results must report the actual corrected plan, not its rejected parent."""
+    cycle = accounting(plan)['scopes'].get('final', {}).get('cycle', {})
+    if cycle.get('kind') != 'plan' or cycle.get('status') != 'approved':
+        return None
+    ref = cycle['child_contract']
+    contract = json.loads(Path(ref['path']).read_text())
+    if rework.digest(contract) != ref['sha256']:
+        raise dev.DevError('saved whole-plan rework contract changed')
+    result = rework.child_result(cycle['engine_state'], contract)
+    if not result['complete_workflow'] or result['verdict']['verdict'] != 'APPROVED':
+        raise dev.DevError('saved whole-plan approval no longer verifies')
+    if any(cycle[key] != result[key] for key in ('plan', 'job', 'head', 'engine_state')):
+        raise dev.DevError('saved whole-plan correction identity changed')
+    return result
 
 
 def _stop(db, plan_id, ledger, reason):
@@ -283,12 +431,13 @@ def _resume(db, settings, plan_id, ledger, log):
         _approved(db, plan_id, cycle)
 
 
-def _review(db, settings, plan, cycle, wt, log):
+def _review(db, settings, plan, cycle, wt, log, *, frozen=None):
     from .cli import _dev_council
     from .review import ReviewExecutor, build_prompt, create_job, job_dir
     from .snapshot import capture, make_writable
     import shutil
     job_id, c = cycle['job'], cycle['contract']
+    frozen = frozen if frozen is not None else c['frozen']
     if db.get_job(job_id) and all(s['status'] == 'done' for s in db.slots(job_id)):
         return  # require_council below verifies their bytes; no capacity needed for completed slots
     kinds, routes, runner = _dev_council(settings)
@@ -300,14 +449,14 @@ def _review(db, settings, plan, cycle, wt, log):
             shutil.rmtree(jd)
         snap = capture(str(wt), jd, base=c['parent']['head'], head=cycle['head'], merge_base=False,
                        max_diff_bytes=settings.max_diff_bytes)
-        brief = rework.brief(c) + '\nFrozen requirements:\n' + json.dumps(c['frozen'], ensure_ascii=False)
+        brief = rework.brief(c) + '\nFrozen requirements:\n' + json.dumps(frozen, ensure_ascii=False)
         prompt = build_prompt(snap, Path(snap['diff_path']).read_text(), brief,
                               inline_limit=settings.council_inline_bytes,
                               context_bytes=settings.review_context_bytes, context_file_bytes=settings.review_context_file_bytes)
         from .evidence_delivery import budget
         budget(prompt)
         create_job(db, snap, prompt, settings, {'brief': brief, 'slot_kinds': kinds, 'strict_composition': True,
-                   'hybrid': True, 'rework': c, 'development': c['frozen'],
+                   'hybrid': True, 'rework': c, 'development': frozen,
                    'development_verification': cycle['verification']}, job_id=job_id)
     ReviewExecutor(db, settings, routes, runner, log=log).run(job_id)
 
@@ -329,7 +478,7 @@ def _reconcile(db, settings, job, c, folder):
                   'Return an explicit Decision: approve, request-changes, or needs-investigation with reasons. '
                   'No further automatic implementation is allowed; unresolved findings go to the independent '
                   'Delta Nickquisition. Do not invent consensus or cast a judicial ballot.\n'
-                  + rework.packet(job) + '\nFrozen requirements:\n' + json.dumps(c['frozen'])
+                  + rework.packet(job) + '\nFrozen requirements:\n' + json.dumps(c.get('frozen') or job['params']['development'])
                   + '\n\n' + '\n\n'.join(f'Nick {label}, verbatim:\n{text}'
                                           for label, _, text in evil.council_responses(db, job['id'])))
         from .evidence_delivery import budget
