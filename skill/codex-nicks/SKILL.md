@@ -18,8 +18,9 @@ reviews with `resume`, and judging with `nickquisition run`. Use `dev status`, `
 For initial unattended delivery use `dev deliver`. For a concluded REJECTED implementation, inspect the
 verdict and use `dev rework PLAN --from JOB` only with explicit user authorization. Follow the shared
 [rework command sequence](WORKFLOW.md#user-authorized-rework-of-a-rejection), including the returned child
-state for delta-verdict inspection and any separately authorized next cycle. Never start the next cycle
-automatically or treat workflow completion as judicial approval.
+state for delta-verdict inspection and any separately authorized next cycle. The engine owns the configured
+automatic task-correction allowance; never start an additional cycle yourself or treat workflow completion
+as judicial approval.
 
 Configure `nicks config set subscriptions auto|claude-only|codex-only|both` and
 `nicks config set mode hybrid|restricted` independently of the host. Use `--subscriptions` and `--mode`

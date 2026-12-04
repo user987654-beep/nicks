@@ -58,6 +58,9 @@ def artifact_identity(job: dict) -> tuple[str, dict]:
     detail = {"job_id": job["id"], "repo": snap["repo"], "base_sha": snap.get("base_sha"),
               "head_kind": snap["head_kind"], "head_commit": snap.get("head_commit"), "head_tree": snap.get("head_tree"),
               "diff_sha256": snap["diff_sha256"]}
+    if job.get('params', {}).get('development'):
+        from .rework import digest
+        detail['development_sha256'] = digest(job['params']['development'])
     if job.get('params', {}).get('judicial_protocol'):
         from .judicial_protocol import load, digest as protocol_digest
         detail['protocol_sha256'] = protocol_digest(load(job))

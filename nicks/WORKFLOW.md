@@ -521,6 +521,26 @@ eligible, run the Nickquisition on the printed job and then `nicks dev conclude`
   command.
 - Never merge into the user's branches unless they ask.
 
+**Automatic judicial correction.** New plans pin `dev_auto_rework_limit` (default 1; set 0 in
+configuration or pass `dev plan`/`dev deliver --auto-rework-limit 0` to disable). On a released,
+verified REJECTED verdict, `nickquisition run`/`convene` reserves one correction in the existing
+plan journal. It supports a current `dev review PLAN TASK` inside an unfinished plan and a final
+single-task plan review. The original task scope, requirements, counters and rejection evidence
+remain fixed. Existing Shortys implement the correction; three fresh independent blind reviews,
+Architect reconciliation, engine verification and Delta Nickquisition judge the changed candidate.
+Inspect the separate `automatic_rework` result: the parent verdict remains REJECTED even when
+the correction is approved. Approval permits normal progress; another rejection or exhausted
+budget requires user intervention. Never add a second judicial amendment yourself.
+
+Resume the same cycle with `nickquisition run PARENT_JOB` or `dev execute PLAN`. The reservation,
+worker allowance and one-hour deadline are durable and cannot be renewed by a restart. Missing
+reviews, incomplete ballots and delivery failures use existing recovery; they are not new
+substantive rejections. An interrupted reconciliation requires manual recovery from its retained
+response. Do not start a fresh correction to work around it. Legacy jobs without task provenance,
+stale candidates and final multi-task reviews require explicit intervention. Read-only `verdict`
+and `show` never dispatch correction work. `dev rework` remains a separately user-authorized
+whole-plan child workflow; do not invoke it automatically after this allowance is consumed.
+
 The engine, not you, enforces isolation, scope, verification, retry budgets, dependency order and the billing
 gate. Never edit the private clones yourself to make a task pass.
 

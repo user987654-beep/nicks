@@ -6,7 +6,7 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "ec6459ff30cb374b6cd32402acf97b812acf8dba36d47c66606b2724b8c2bb19"
+      "sha256": "112e848b94779eb09cd2d3b65c4e6c530420ac58494de9d6bc9212d6daf46104"
     },
     "bin/nicks": {
       "mode": "100755",
@@ -42,11 +42,11 @@
     },
     "nicks/WORKFLOW.md": {
       "mode": "100644",
-      "sha256": "ebbfd13322654af2ed80aef0378ee8bc289395dc7edc44566d8b2a91de94b1ca"
+      "sha256": "5d11742c127ab3a5f5bd78e18873a3aba61503b75b66930cc4cad86d6b614fdb"
     },
     "nicks/__init__.py": {
       "mode": "100644",
-      "sha256": "191e54803e8e9bdacc5de56174ff294e1d65a8018b58b4f54926442221cc501d"
+      "sha256": "395964f386f8f4ae860ce43a7b1d3ba84d8b56ac2e1fa57799388bee281cceda"
     },
     "nicks/__main__.py": {
       "mode": "100644",
@@ -54,7 +54,11 @@
     },
     "nicks/architect.py": {
       "mode": "100644",
-      "sha256": "4066db5b748ab079fb8e46539940a31c9cc3b7a4ebd9037d2f56c30c79c2d958"
+      "sha256": "77af646bfe47e4635e09caa3c2fe483256c05149a2c3b210fb4a3645d418b675"
+    },
+    "nicks/auto_rework.py": {
+      "mode": "100644",
+      "sha256": "7aaf084f1b1f825369c63e202bef0083531600cac89ea30da7cdcdb04ddaca86"
     },
     "nicks/billing.py": {
       "mode": "100644",
@@ -66,7 +70,7 @@
     },
     "nicks/cli.py": {
       "mode": "100644",
-      "sha256": "bd395b55f721d530f38899fc55f66a603e195ec1cb57a1d9c192df93dcb75717"
+      "sha256": "ff94c445cd30ca27e12c963d2c3c1bfd93b6336120de876320c4bccf1a301e13"
     },
     "nicks/competing.py": {
       "mode": "100644",
@@ -74,7 +78,7 @@
     },
     "nicks/config.py": {
       "mode": "100644",
-      "sha256": "913a2e9b75e08d2e7806c8b44bb99d28c4bc1751137e06f4305e8b5b33ffbf31"
+      "sha256": "10d79e422f1009f9412b9ee4909352de3c5fa0d0efe66d8080b50b1102de06f0"
     },
     "nicks/consensus.py": {
       "mode": "100644",
@@ -98,7 +102,7 @@
     },
     "nicks/dev.py": {
       "mode": "100644",
-      "sha256": "d239e39942c925d3aabbe83e4116c83662e5a06c81ed48c654c8f33a651ba3f7"
+      "sha256": "7c3dc1844d054103e4cffc6410b1a3b17d4d3d68fe040e38e3ba0dc6868f427d"
     },
     "nicks/diagnostic.py": {
       "mode": "100644",
@@ -150,7 +154,7 @@
     },
     "nicks/nickquisition.py": {
       "mode": "100644",
-      "sha256": "16683cfc423e40bd3832c9891763a1152138fd4802adab23f47f58d6592b7825"
+      "sha256": "f11681aac21f52a1349c0e5d529a32e762254d26b71693babb3fc48ad55872f3"
     },
     "nicks/nq_live.py": {
       "mode": "100644",
@@ -174,7 +178,7 @@
     },
     "nicks/policy.py": {
       "mode": "100644",
-      "sha256": "b48c26d2fe428f0d2fe34429b8a5a994911a056e1fea18316a174c7f1db39556"
+      "sha256": "0974625210c788271db9df3d9a3766dcf0e71b20a6a43d241a38446345d85953"
     },
     "nicks/preflight.py": {
       "mode": "100644",
@@ -198,7 +202,7 @@
     },
     "nicks/rework.py": {
       "mode": "100644",
-      "sha256": "855f96fe29224e59f7d5d606ca3a9eb1dc43e6fde1232654bef13d57bb202136"
+      "sha256": "21bf61f63ff2ca9943354448e68bd012461cb20979d4cc570ed4c23de836790f"
     },
     "nicks/router.py": {
       "mode": "100644",
@@ -242,11 +246,11 @@
     },
     "pyproject.toml": {
       "mode": "100644",
-      "sha256": "65f5828325456fa01f3aca578b9629ab7803bdce5eda4115aee279d6a18d497f"
+      "sha256": "e301d1bef2ff945da1eda7d5ca0ba6c06e8fe8d63a7b249287b2d58bd58a1941"
     },
     "skill/codex-nicks/SKILL.md": {
       "mode": "100644",
-      "sha256": "fb90132c90b4d25d968bd0e6812a31af10008c62f16f6cd1bb7c8d8c73cc042d"
+      "sha256": "62c90c8b5c65ea29ec35bd181fa029e9f2c71057441cfacfab6a92c87f2498a6"
     },
     "skill/codex-nicks/WORKFLOW.md": {
       "mode": "120000",
@@ -254,7 +258,7 @@
     },
     "skill/nicks/SKILL.md": {
       "mode": "100644",
-      "sha256": "b970ff24e8e75b65c86d758cf64b79d721c87cb2320358180a15916e0f40f1af"
+      "sha256": "597f5712abd5ff291c8d1bfa304cd0457d4f2fa5652dcf243a94c2b64aa50e2a"
     },
     "skill/nicks/WORKFLOW.md": {
       "mode": "120000",
@@ -262,5 +266,5 @@
     }
   },
   "schema": 1,
-  "version": "v0.2.0"
+  "version": "v0.3.0"
 }

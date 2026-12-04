@@ -111,6 +111,7 @@ class Settings:
     dev_max_attempts: int = 4            # worker executions per task per run (infra + implementation)
     dev_max_impl_failures: int = 2       # then the task goes back to Claude for decomposition
     dev_max_repairs: int = 1             # repair rounds after failed verification, within one attempt
+    dev_auto_rework_limit: int = 1       # one judicial correction per plan; 0 disables it
     dev_max_scope_entries: int = 8       # plan validation: a worker task names at most this many scope globs
     dev_max_file_bytes: int = 512_000    # a changed file larger than this is rejected
     dev_agent_steps: int = 60

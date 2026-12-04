@@ -50,6 +50,7 @@ def _settings(args) -> Settings:
         "min_nicks": getattr(args, "min_nicks", None),
         "job_timeout": getattr(args, "timeout", None),
         "attempt_timeout": getattr(args, "attempt_timeout", None),
+        "dev_auto_rework_limit": getattr(args, "auto_rework_limit", None),
         "allow_local": False if getattr(args, "no_local", False) else None,
         "subscription_profile": getattr(args, "subscriptions", None),
         "restricted": (getattr(args, "mode", None) == "restricted") if getattr(args, "mode", None) else None,
@@ -552,6 +553,14 @@ def cmd_nickquisition(args) -> int:
         v["report"] = latest['report_path'] if latest else str(Path(rnd["evidence_path"]).parent / "verdict.md")
     nq_live.print_panel(db, job["id"], v.get("round"), stream=shown_to)   # only once the verdict is recorded
     public = nq.public_verdict(db, job['id'], v)
+    automatic = None
+    if args.action in ('run', 'convene'):
+        from .auto_rework import after_verdict
+        automatic = after_verdict(db, settings, job['id'], log)
+        if automatic:
+            public['automatic_rework'] = automatic
+            if not args.json:
+                print('AUTOMATIC REWORK: ' + json.dumps(automatic), file=shown_to)
     if public['sealed']:
         if args.json:
             print(json.dumps(public, indent=2))
@@ -569,6 +578,9 @@ def cmd_nickquisition(args) -> int:
             print(f"  BLOCKER: {blk}")
         print(f"  integrity: {v['integrity']}" + (f" - {'; '.join(v['integrity_problems'])}" if v["integrity_problems"] else ""))
         print(f"REPORT: {v.get('report')}")
+    if automatic:
+        return EXIT_OK if automatic['status'] == 'approved' else (
+            2 if automatic['status'] == 'intervention' else EXIT_INSUFFICIENT)
     return {"APPROVED": EXIT_OK, "REJECTED": 2, "BLOCKED": 2, "INCOMPLETE": EXIT_INSUFFICIENT}.get(v["verdict"], EXIT_ERR)
 
 
@@ -860,6 +872,13 @@ def cmd_dev(args) -> int:
         return {"verified": EXIT_OK, "needs-decomposition": EXIT_INSUFFICIENT,
                 "blocked": EXIT_INSUFFICIENT}.get(res["status"], EXIT_NONE)
     if args.action == "execute":
+        cycle = plan.get('detail', {}).get('automatic_rework', {}).get('cycle')
+        if cycle and cycle['status'] != 'approved':
+            from .auto_rework import after_verdict
+            result = after_verdict(db, settings, cycle['contract']['parent']['job'])
+            if result['status'] != 'approved':
+                print(json.dumps({'automatic_rework': result}, indent=2))
+                return EXIT_INSUFFICIENT
         res = dev.execute_plan(db, settings, plan["id"], args.max_seconds)
         print(json.dumps(res, indent=2) if args.json else dev.status_report(db, plan["id"]))
         if res["stop"] == "paused" or (res["status"] in ("executing", "planned") and res["stop"] is None and res["pending"]):
@@ -1026,8 +1045,10 @@ def _dev_review(db, dev, plan: dict, task: str | None, as_json: bool, diagnostic
           file=sys.stderr)
     from .policy import restore
     settings = restore(load_settings(), (plan.get("detail") or {}).get("execution_policy"))
+    from .auto_rework import metadata
     return cmd_review(build_parser().parse_args(argv), settings=settings, development=True,
-                      metadata={'development_verification': dev.review_verification(db, plan, integ['head']),
+                      metadata={'development': metadata(db, plan, task),
+                                'development_verification': dev.review_verification(db, plan, integ['head']),
                                 **({'rework': plan['detail']['rework']} if plan['detail'].get('rework') else {})})
 
 
@@ -1300,6 +1321,8 @@ def build_parser() -> argparse.ArgumentParser:
     dv.add_argument("--add", action="store_true", help="amend: add new tasks (e.g. an integration fix)")
     dv.add_argument("--reason", help="amend: why the task is split / added (required, recorded)")
     dv.add_argument("--from", dest="from_job", help="rework: exact concluded rejected review job")
+    dv.add_argument("--auto-rework-limit", type=int, choices=(0, 1),
+                    help="plan/deliver: automatic judicial corrections per plan (default 1; 0 disables)")
     dv.add_argument("--max-seconds", type=float, help="execute: time budget for this call (default dev_execute_seconds)")
     dv.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"]); dv.add_argument("--mode", choices=["hybrid", "restricted"])
     dv.add_argument("--json", action="store_true")

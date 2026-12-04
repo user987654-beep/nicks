@@ -25,7 +25,8 @@ For initial unattended delivery use `nicks dev deliver`. With the Claude subscri
 authorized it launches a Codex host. For a concluded REJECTED implementation, inspect the verdict and use
 `dev rework PLAN --from JOB` only with explicit user authorization, following the shared
 [rework command sequence](WORKFLOW.md#user-authorized-rework-of-a-rejection) and the returned child state.
-Never start the next cycle automatically or treat workflow completion as judicial approval. For one ready
+The engine owns the configured automatic task-correction allowance; never start an additional cycle
+yourself or treat workflow completion as judicial approval. For one ready
 story use `dev compete PLAN TASK` (Codex Luna if authorized, otherwise Claude Haiku). `deliver`, `rework` and
 `compete` outlast a foreground Bash call: run them with `run_in_background` (or ask the user to run them with
 `! nicks ...`) and report the printed `HOST`/`ENGINE_STATE` and JSON result. If you are yourself a delivery

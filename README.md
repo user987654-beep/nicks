@@ -24,7 +24,7 @@ Run every workflow—guided, unattended delivery, rework, and competing implemen
 2. **Build.** A worker implements each task in an isolated worktree. Scope checks and tests gate integration.
 3. **Review.** Three independent blind reviews inspect the integrated change by default. Findings are reconciled and fixes verified.
 4. **Judge.** Good Nick, Evil Nick, and Neutral Nick investigate, deliberate, and vote. All three valid ballots are required; two out of three decide. Confirmed new test regressions can still block approval.
-5. **Rework.** With user authorization, repairs start from the exact rejected revision. Delta Nickquisition checks unresolved blockers and regressions introduced by the correction, without reopening unrelated unchanged code.
+5. **Rework.** A verified task rejection automatically gets one bounded correction per plan. Repairs start from the exact rejected revision; Delta Nickquisition checks unresolved blockers and regressions introduced by the correction. Further cycles require user intervention.
 
 The Python orchestrator manages execution, evidence, verification, and vote counting. No single agent can approve a change. Independent sessions may use the same model.
 
@@ -82,6 +82,19 @@ NICKS_HOME=/path/from/engine_state nicks dev rework PLAN --from REJECTED_JOB --m
 ```
 
 Each rework returns its own state and IDs. Use those for inspection and any separately authorized next cycle. A completed workflow can end in REJECT; completion is not approval.
+
+For new development plans, `dev_auto_rework_limit` defaults to `1`. Disable it with
+`nicks config set dev_auto_rework_limit 0` or `nicks dev plan ... --auto-rework-limit 0`
+(`dev deliver` accepts the same option). The plan retains its allowance across restarts.
+`nickquisition run` and `convene` automatically correct a released, verified rejection of a
+current task review, including a task inside an unfinished plan. A final single-task plan
+review is also supported. Resume with the same `nickquisition run JOB` or `dev execute PLAN`.
+The original verdict remains REJECTED; the result separately identifies the correction job.
+Three fresh blind reviews, reconciliation, verification and Delta judging are required.
+Another rejection stops for user intervention. Incomplete judging uses existing recovery and
+never creates another correction. Legacy reviews without a frozen task link, stale candidates,
+and final reviews spanning multiple tasks require explicit intervention. Interrupted
+reconciliation retains its response for manual recovery; its inference is not replayed.
 
 For one ready story in an existing prepared plan, opt into competition:
 

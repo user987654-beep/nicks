@@ -19,6 +19,8 @@ FIELDS = ("host", "subscription_profile", "authorized_subscriptions", "restricte
 
 
 def validate(s):
+    if type(s.dev_auto_rework_limit) is not int or s.dev_auto_rework_limit not in (0, 1):
+        raise ValueError("dev_auto_rework_limit must be 0 or 1")
     if s.subscription_profile not in PROFILES:
         raise ValueError("unknown subscription_profile: " + str(s.subscription_profile))
     if s.host not in ("auto", "codex", "claude"):

@@ -319,14 +319,9 @@ def _create_plan(db, settings, repo, request, manifest, base, debate, directory)
     (d / "manifest.json").write_text(text, encoding="utf-8")
     (d / "request.txt").write_text(request, encoding="utf-8")
     dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True).stdout
-    with db.tx():
-        db.execute("INSERT INTO dev_plans (id, created_at, repo, base_sha, request, manifest, manifest_sha256, dir) "
-                   "VALUES (?,?,?,?,?,?,?,?)", (plan_id, time.time(), str(root), base_sha, request, text, _sha(text), str(d)))
-        for t in manifest["tasks"]:
-            db.execute("INSERT INTO dev_tasks (plan_id, task_id, status, spec, updated_at) VALUES (?,?,?,?,?)",
-                       (plan_id, t["id"], "pending", json.dumps(t), time.time()))
     from .policy import snapshot as policy_snapshot
-    req = {"execution_policy": policy_snapshot(settings)}
+    req = {"execution_policy": policy_snapshot(settings),
+           "automatic_rework": {"limit": 0 if rework else settings.dev_auto_rework_limit, "used": 0}}
     if rework:
         req["rework"] = rework
     if debate:                                             # Stake-Based Design Debate V1 replaces the critic
@@ -335,8 +330,13 @@ def _create_plan(db, settings, repo, request, manifest, base, debate, directory)
         req["critic_required"] = True
     if getattr(settings, "dev_adversarial_tests", False):  # V1D.2: and the Adversarial Test Designer stage
         req["adversarial_required"] = True
-    if req:
-        db.set_dev_plan(plan_id, detail=req)
+    with db.tx():
+        db.execute("INSERT INTO dev_plans (id, created_at, repo, base_sha, request, manifest, manifest_sha256, dir, detail) "
+                   "VALUES (?,?,?,?,?,?,?,?,?)", (plan_id, time.time(), str(root), base_sha, request, text, _sha(text), str(d),
+                                              json.dumps(req)))
+        for t in manifest["tasks"]:
+            db.execute("INSERT INTO dev_tasks (plan_id, task_id, status, spec, updated_at) VALUES (?,?,?,?,?)",
+                       (plan_id, t["id"], "pending", json.dumps(t), time.time()))
     write_plan_md(db, plan_id)
     plan = db.dev_plan(plan_id)
     plan["warnings"] = (["the repository has uncommitted changes; they are NOT part of the plan's base commit"]
@@ -1138,6 +1138,8 @@ def run_task(db, settings, plan_ref: str | None = None, task_id: str | None = No
     plan = db.dev_plan(plan_ref) if plan_ref else db.latest_dev_plan()
     if not plan:
         raise DevError(f"no plan matching {plan_ref!r}" if plan_ref else "no development plans yet")
+    from .auto_rework import check_progress
+    check_progress(plan)
     from .rework import check_deadline
     check_deadline(plan)
     from .policy import restore
@@ -1147,6 +1149,7 @@ def run_task(db, settings, plan_ref: str | None = None, task_id: str | None = No
     if (why := critic_pending(plan) or debate_pending_(plan) or adversarial_pending(plan)):
         raise DevError(f"plan {plan['id']}: {why}")
     with plan_lock(plan):
+        check_progress(db.dev_plan(plan['id']))
         if (db.dev_plan(plan['id']).get('detail') or {}).get('competition', {}).get('status') not in (None, 'integrated'):
             raise DevError('this plan has a competing implementation in progress; resume `dev compete`')
         recover(db, plan["id"], log)
@@ -1741,6 +1744,8 @@ def execute_plan(db, settings, plan_ref: str | None = None, max_seconds: float |
     plan = db.dev_plan(plan_ref) if plan_ref else db.latest_dev_plan()
     if not plan:
         raise DevError(f"no plan matching {plan_ref!r}" if plan_ref else "no development plans yet")
+    from .auto_rework import check_progress
+    check_progress(plan)
     from .rework import check_deadline
     check_deadline(plan)
     from .policy import restore
@@ -1755,6 +1760,7 @@ def execute_plan(db, settings, plan_ref: str | None = None, max_seconds: float |
     executed: list[dict] = []
     integrations: list[tuple[str, str]] = []
     with plan_lock(plan):
+        check_progress(db.dev_plan(plan['id']))
         if (db.dev_plan(plan['id']).get('detail') or {}).get('competition', {}).get('status') not in (None, 'integrated'):
             raise DevError('this plan has a competing implementation in progress; resume `dev compete`')
         recover(db, plan["id"], log)
@@ -1833,36 +1839,43 @@ def verify_integration(db, settings, plan: dict) -> dict:
     if not live or any(t["status"] != "verified" for t in live):
         raise DevError("not every task is verified yet: " + ", ".join(f"{t['task_id']}={t['status']}" for t in live
                                                                        if t["status"] != "verified"))
+    from .auto_rework import check_progress
+    check_progress(plan)
     with plan_lock(plan):
-        gitdir, wt, head = ensure_state(db, plan)
-        g(gitdir, wt, "reset", "--quiet", "--hard", head)
-        out = Path(plan["dir"]) / "integration" / (time.strftime("v%Y%m%d-%H%M%S-") + secrets.token_hex(2))
-        out.mkdir(parents=True)                    # unique: two integrations within one second must not collide
-        cmds = integration_commands(plan, db)
-        v = verify(gitdir, out, cmds, settings.dev_verify_timeout)
-        adv = dict((plan.get("detail") or {}).get("adversarial") or {})
-        if v["passed"] and adv.get("status") == "frozen":
-            from .testdesign import record_holdout, run_suite
-            con = run_suite(plan, gitdir, head, "contract", settings)
-            adv["contract_run"] = con
-            if con["failed_accepted"] or not con["finished"]:
-                v = dict(v, passed=False, adversarial_contract_failed=con["failed_accepted"] or ["(run did not finish)"])
-            hold = run_suite(plan, gitdir, head, "holdout", settings)
-            path, first = record_holdout(plan, hold)
-            if first:
-                adv["holdout_first_run"] = hold            # the historical first run, never overwritten
-                adv["holdout_first_run_path"] = str(path)
-            adv.setdefault("holdout_runs", []).append({"path": str(path), "head": head, "at": hold["at"],
-                                                       "sha256": _sha(path.read_bytes()),
-                                                       "failed": sorted(k for k, o in hold["results"].items()
-                                                                        if o not in ("ok", "skipped"))})
-        detail = dict(plan.get("detail") or {}, adversarial=adv) if adv else dict(plan.get("detail") or {})
-        detail = dict(detail, integration={"head": head, "tree": g(gitdir, None, "rev-parse", head + "^{tree}").strip(),
-                                           "passed": v["passed"], "dir": str(out),
-                                           "commands": cmds, "runs": v["runs"]})
-        db.set_dev_plan(plan["id"], status="integration-verified" if v["passed"] else "integration-failed", detail=detail)
-        _event(plan, "integration", head=head, passed=v["passed"])
-        write_plan_md(db, plan["id"])
+        return _verify_integration(db, settings, plan)
+
+
+def _verify_integration(db, settings, plan, extra_commands=()):
+    """Existing final gates; caller holds the plan lock."""
+    gitdir, wt, head = ensure_state(db, plan)
+    g(gitdir, wt, "reset", "--quiet", "--hard", head)
+    out = Path(plan["dir"]) / "integration" / (time.strftime("v%Y%m%d-%H%M%S-") + secrets.token_hex(2))
+    out.mkdir(parents=True)                    # unique: two integrations within one second must not collide
+    cmds = _dedupe(integration_commands(plan, db) + list(extra_commands))
+    v = verify(gitdir, out, cmds, settings.dev_verify_timeout)
+    adv = dict((plan.get("detail") or {}).get("adversarial") or {})
+    if v["passed"] and adv.get("status") == "frozen":
+        from .testdesign import record_holdout, run_suite
+        con = run_suite(plan, gitdir, head, "contract", settings)
+        adv["contract_run"] = con
+        if con["failed_accepted"] or not con["finished"]:
+            v = dict(v, passed=False, adversarial_contract_failed=con["failed_accepted"] or ["(run did not finish)"])
+        hold = run_suite(plan, gitdir, head, "holdout", settings)
+        path, first = record_holdout(plan, hold)
+        if first:
+            adv["holdout_first_run"] = hold            # the historical first run, never overwritten
+            adv["holdout_first_run_path"] = str(path)
+        adv.setdefault("holdout_runs", []).append({"path": str(path), "head": head, "at": hold["at"],
+                                                   "sha256": _sha(path.read_bytes()),
+                                                   "failed": sorted(k for k, o in hold["results"].items()
+                                                                    if o not in ("ok", "skipped"))})
+    detail = dict(plan.get("detail") or {}, adversarial=adv) if adv else dict(plan.get("detail") or {})
+    detail = dict(detail, integration={"head": head, "tree": g(gitdir, None, "rev-parse", head + "^{tree}").strip(),
+                                       "passed": v["passed"], "dir": str(out),
+                                       "commands": cmds, "runs": v["runs"]})
+    db.set_dev_plan(plan["id"], status="integration-verified" if v["passed"] else "integration-failed", detail=detail)
+    _event(plan, "integration", head=head, passed=v["passed"])
+    write_plan_md(db, plan["id"])
     return {"head": head, **v, "commands": cmds, "dir": str(out)}
 
 
@@ -1950,6 +1963,12 @@ def status_report(db, plan_ref: str | None = None) -> str:
     if plan.get("review_job"):
         L.append(f"final review job {plan['review_job']}" + (f"; verdict {plan['detail']['verdict']['verdict']}"
                                                           if (plan.get("detail") or {}).get("verdict") else ""))
+    automatic = plan.get('detail', {}).get('automatic_rework')
+    if automatic:
+        cycle = automatic.get('cycle') or {}
+        L.append(f"automatic rework {automatic['used']}/{automatic['limit']} used"
+                 + (f"; {cycle['status']}; correction job {cycle['job']}" if cycle else '')
+                 + ('; user intervention required' if automatic.get('blocked') else ''))
     L.append("")
     if (plan.get("detail") or {}).get("awaiting_judgment"):
         L += ["AWAITING_JUDGMENT: " + "; ".join(plan["detail"]["awaiting_judgment"]["blockers"])[:400]]
@@ -2012,6 +2031,8 @@ def integrate(db, plan: dict, task_id: str | None = None) -> dict:
     Without: every verified task of the plan, cherry-picked in dependency order into a fresh integration clone.
     The Nickquisition therefore never judges a task's increment in isolation: a defect introduced by T1 stays in
     the diff it reviews after T2."""
+    from .auto_rework import check_progress
+    check_progress(db.dev_plan(plan['id']))
     tasks = {t["task_id"]: t for t in db.dev_tasks(plan["id"])}
     if task_id:
         t = tasks.get(task_id)

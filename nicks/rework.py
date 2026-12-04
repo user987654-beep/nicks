@@ -44,22 +44,14 @@ def context(settings):
 
 
 def _parent(db, plan_id, job_id):
-    from . import nickquisition as nq
-    from .snapshot import tree_digest
     plan = db.dev_plan(plan_id)
     job = db.get_job(job_id)
     if not plan or not job or plan.get('review_job') != job['id'] or plan.get('status') != 'rejected':
         raise dev.DevError('rework requires the concluded rejected job of the named plan')
-    verdict = nq.verify(db, job['id'])
-    if verdict['verdict'] != 'REJECTED' or verdict['integrity'] != 'ok' or verdict['delivery_integrity'] != 'ok':
-        raise dev.DevError('rework requires an intact genuine REJECTED verdict')
+    verdict, inherited, report = rejection(db, job_id)
     snap = job['snapshot']
     if snap['head_commit'] != plan.get('head'):
         raise dev.DevError('rejected judgment is stale for this plan')
-    if dev._sha(Path(snap['diff_path']).read_bytes()) != snap['diff_sha256']:
-        raise dev.DevError('rejected diff integrity failure')
-    if tree_digest(Path(snap['snapshot_dir'])) != snap['snapshot_digest']:
-        raise dev.DevError('rejected source snapshot integrity failure')
     store = Path(plan['dir']) / 'state/git'
     tree = dev.g(store, None, 'rev-parse', plan['head'] + '^{tree}').strip()
     if tree != snap['head_tree']:
@@ -67,7 +59,23 @@ def _parent(db, plan_id, job_id):
     integration = plan.get('detail', {}).get('integration', {})
     if integration.get('head') != plan['head'] or not integration.get('passed'):
         raise dev.DevError('rework requires the verified rejected implementation')
-    rnd = nq.current_round(db, job['id'])
+    return plan, job, store, verdict, inherited, report
+
+
+def rejection(db, job_id, round_=None):
+    """Verify and retain original attributed findings from a released rejection."""
+    from . import nickquisition as nq
+    from .snapshot import tree_digest
+    job = db.get_job(job_id)
+    verdict = nq.verify(db, job_id, round_)
+    if verdict['verdict'] != 'REJECTED' or verdict['integrity'] != 'ok' or verdict['delivery_integrity'] != 'ok':
+        raise dev.DevError('rework requires an intact genuine REJECTED verdict')
+    snap = job['snapshot']
+    if dev._sha(Path(snap['diff_path']).read_bytes()) != snap['diff_sha256']:
+        raise dev.DevError('rejected diff integrity failure')
+    if tree_digest(Path(snap['snapshot_dir'])) != snap['snapshot_digest']:
+        raise dev.DevError('rejected source snapshot integrity failure')
+    rnd = nq._round(db, job['id'], verdict['round'])
     rows = nq.ballots(db, job['id'], rnd['round'])
     inherited = []
     for member, ballot in rows.items():
@@ -116,7 +124,7 @@ def _parent(db, plan_id, job_id):
     if not archived.is_file() or unframe(archived.read_text()) != unframe(report):
         raise dev.DevError('parent judgment report differs from its verified ballots')
     report = archived.read_text()
-    return plan, job, store, verdict, inherited, report
+    return verdict, inherited, report
 
 
 def prepare(db, settings, plan_id, job_id, seconds):
