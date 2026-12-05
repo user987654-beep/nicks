@@ -793,6 +793,13 @@ def cmd_dev(args) -> int:
     from . import dev
     db = open_db()
     settings = _settings(args)
+    if args.action == 'recover-admission':
+        from .admission import recover
+        if not args.plan:
+            raise ValueError('usage: nicks dev recover-admission PLAN [TASK] [--apply] [--evidence-root DIR]')
+        print(json.dumps(recover(db, args.plan, task_id=args.task, apply=args.apply,
+                                 evidence_root=args.evidence_root, settings=settings), indent=2))
+        return EXIT_OK
     if args.action == 'rework':
         from .rework import deliver
         if not args.plan or not args.from_job:
@@ -1296,7 +1303,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "jailed worktree -> engine verification -> Nickquisition review")
     dv.add_argument("action", choices=["plan", "execute", "status", "amend", "integrate", "conclude", "run", "show",
                                        "review", "preflight", "critique", "revise", "testdesign", "testfreeze",
-                                       "debate", "compete", "deliver", "rework"],
+                                       "debate", "compete", "deliver", "rework", "recover-admission"],
                     help="plan: register Architect Nick's manifest; execute: run ready tasks in dependency order (resumable); "
                          "status: plan/task table; amend: Architect Nick's decomposition; integrate: integration verification "
                          "+ final Council review; conclude: record the Nickquisition verdict; run/show/review: single task; "
@@ -1331,6 +1338,8 @@ def build_parser() -> argparse.ArgumentParser:
     dv.add_argument("--max-seconds", type=float, help="execute: time budget for this call (default dev_execute_seconds)")
     dv.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"]); dv.add_argument("--mode", choices=["hybrid", "restricted"])
     dv.add_argument("--json", action="store_true")
+    dv.add_argument('--apply', action='store_true', help='recover-admission: append proven corrections (default: inspect only)')
+    dv.add_argument('--evidence-root', help='recover-admission: copied plan evidence directory for a disposable/backup journal')
     dv.set_defaults(func=cmd_dev)
 
     d = sub.add_parser("doctor", help="check the environment; --probe sends a tiny prompt to each eligible route")

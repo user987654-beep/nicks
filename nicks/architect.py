@@ -357,8 +357,8 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
               + 'Return the actual final plan/job/commit/verdict and any blockers.\n\n'
               + (skill / 'SKILL.md').read_text() + '\n\n' + (skill / 'WORKFLOW.md').read_text()
               + '\n\nORIGINAL USER REQUEST:\n' + request)
-    from .evidence_delivery import budget
-    budget(prompt)
+    from .request_context import prepare, admit
+    prompt, context_root = prepare(prompt, out)
     (out / 'prompt.txt').write_text(prompt)
     cmd = _host_command(host, binary, model, work, out)
     # Same private-/tmp launch used by every hardened worker. The host remains
@@ -367,7 +367,11 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
     ro = [*login_ro, engine / 'nicks', engine / 'bin', engine / 'skill', skill.resolve(), root]
     if settings.rework_context:
         ro.append(Path(settings.rework_context['path']))
-    cmd = wrap(cmd, snapshot=work, home=home, binary=binary, extra_ro=ro, extra_rw=[out], writable=True)
+    cmd = wrap(cmd, snapshot=work, home=home, binary=binary, extra_ro=ro, extra_rw=[out], writable=True,
+               ro_overlays=[context_root] if context_root else [])
+    error = admit(prompt, out, cmd)
+    if error:
+        raise dev.PlanError(error)
     launch = {'command': cmd, 'host': host, 'model': model, 'started_at': time.time(), 'deadline': deadline,
               'repository': str(root), 'baseline': dev._resolve(root, 'HEAD'), 'skill': str(skill),
               'engine_state': str(journal), 'operator_interventions': 0,

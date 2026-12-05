@@ -245,7 +245,8 @@ class RoleRunner:
             try:
                 if provider == "openai":
                     res = CodexRunner(model=model, writable=self.writable, **kw).run(prompt, snapshot, attempt, remaining,
-                                                           resume_thread=resume_thread, session_store=session_store)
+                                                           resume_thread=resume_thread, session_store=session_store,
+                                                           **({'context_delivery': True} if self.role == 'architect' else {}))
                 else:
                     if self.writable and not self.text_only_fallback and not self.proposal_scope:
                         # Claude's in-process file tools cannot be separated from its OAuth login.
@@ -260,7 +261,13 @@ class RoleRunner:
                         store.mkdir(parents=True, exist_ok=True)
                         history = store / "conversation.txt"
                         prior = history.read_text() if resume_thread and history.exists() else ""
-                        res = ClaudeRunner(**kw).run(model, prior + "\n" + prompt, snapshot, attempt, remaining)
+                        from .request_context import relay, sizes, INLINE
+                        request = prior + '\n' + prompt
+                        runner = ClaudeRunner(**kw)
+                        if self.role == 'architect' and max(sizes(request).values()) > INLINE:
+                            res = relay(request, attempt, lambda p, d, t: runner.run(model, p, snapshot, d, t), remaining)
+                        else:
+                            res = runner.run(model, request, snapshot, attempt, remaining)
                         if res.ok:
                             history.write_text(prior + "\n" + prompt + "\n" + (attempt / "response.txt").read_text())
                             # Actual CLI session identity is retained; history belongs only to this role.
@@ -273,7 +280,12 @@ class RoleRunner:
                         request = prompt + context
                         if self.proposal_scope:
                             request += "\nReturn ONLY a JSON proposal matching " + SCHEMA + "\nAllowed scope: " + json.dumps(self.proposal_scope)
-                        res = ClaudeRunner(**kw).run(model, request, snapshot, attempt, remaining)
+                        from .request_context import relay, sizes, INLINE
+                        runner = ClaudeRunner(**kw)
+                        if self.role == 'architect' and max(sizes(request).values()) > INLINE:
+                            res = relay(request, attempt, lambda p, d, t: runner.run(model, p, snapshot, d, t), remaining)
+                        else:
+                            res = runner.run(model, request, snapshot, attempt, remaining)
                         if res.ok and self.proposal_scope:
                             try:
                                 apply_proposal(snapshot, (attempt / "response.txt").read_text(), self.proposal_scope)

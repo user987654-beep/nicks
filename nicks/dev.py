@@ -827,6 +827,8 @@ def build_task_prompt(plan: dict, spec: dict) -> str:
     story = next((s for s in m.get("stories", []) if s["id"] == spec["story"]), {"id": spec["story"], "title": ""})
     bullet = lambda xs: "\n".join(f"- {x}" for x in xs) or "- (none)"
     ctx = ""
+    if plan.get('request'):
+        ctx += '\nOriginal user requirements (verbatim):\n' + plan['request'] + '\n'
     if m.get("architecture"):
         ctx += f"\nArchitecture notes from the architect:\n{m['architecture']}\n"
     if m.get("constraints"):
@@ -876,6 +878,7 @@ class WorkerResult:
     notes: list
     injected: bool = False
     retry_after: float | None = None       # the provider's own reset hint (e.g. OpenCode's retryAfterMs)
+    dispatch_state: str = 'uncertain'
 
 
 class WorkerPool:
@@ -1038,13 +1041,20 @@ class WorkerPool:
                 "in an isolated worktree and run scope checks and tests. Return ONLY JSON matching " + SCHEMA +
                 "\nExplicit allowed scope: " + json.dumps(scope) + context)
             try:
-                res = ClaudeRunner(sandbox=True, sandbox_extra_ro=self.s.sandbox_extra_ro,
-                                   sandbox_extra_rw=self.s.sandbox_extra_rw).run(w.model, proposal_prompt, wt, out, timeout)
+                runner = ClaudeRunner(sandbox=True, sandbox_extra_ro=self.s.sandbox_extra_ro,
+                                      sandbox_extra_rw=self.s.sandbox_extra_rw)
+                from .request_context import relay, sizes, INLINE
+                if max(sizes(proposal_prompt).values()) > INLINE:
+                    res = relay(proposal_prompt, out,
+                                lambda p, d, t: runner.run(w.model, p, wt, d, t), timeout)
+                else:
+                    res = runner.run(w.model, proposal_prompt, wt, out, timeout)
             except NeutralUnavailable as exc:
                 return WorkerResult(False, "auth", str(exc), None, "", [])
             body = (out / "response.txt").read_text(encoding="utf-8") if (out / "response.txt").exists() else ""
             if not res.ok:
-                return WorkerResult(False, res.error_class, res.error, res.model, body, list(res.notes))
+                return WorkerResult(False, res.error_class, res.error, res.model, body, list(res.notes),
+                                    dispatch_state=res.dispatch_state)
             if not res.model:
                 return WorkerResult(False, "attribution", "Claude worker did not report its actual model", None, body, list(res.notes))
             try:
@@ -1055,26 +1065,31 @@ class WorkerPool:
                 return WorkerResult(False, "proposal_apply", str(exc), res.model, body, list(res.notes))
             except ValueError as exc:
                 return WorkerResult(False, "proposal", str(exc), res.model, body, list(res.notes))
-            return WorkerResult(True, None, None, res.model, body, list(res.notes))
+            return WorkerResult(True, None, None, res.model, body, list(res.notes), dispatch_state=res.dispatch_state)
         if w.engine == "codex":
             from .evil import CodexRunner, EvilUnavailable
             try:
                 r = CodexRunner(sandbox=True, model=w.model, extra_args=w.args, writable=True, ro_overlays=overlays,
                                 sandbox_extra_ro=self.s.sandbox_extra_ro, sandbox_extra_rw=self.s.sandbox_extra_rw
-                                ).run(prompt, wt, out, timeout,
+                                ).run(prompt, wt, out, timeout, context_delivery=True,
                                       **({'session_store': self.session_store} if getattr(self, 'session_store', None) else {}))
             except EvilUnavailable as exc:
                 return WorkerResult(False, "auth", str(exc), None, "", [])
             text = (out / "response.txt").read_text(encoding="utf-8") if (out / "response.txt").exists() else ""
-            return WorkerResult(r.ok, r.error_class, r.error, r.model, text, list(r.notes))
+            return WorkerResult(r.ok, r.error_class, r.error, r.model, text, list(r.notes), dispatch_state=r.dispatch_state)
         from .providers import provider_env
         from .runner import FaultPlan, OpenCodeRunner
+        from .request_context import prepare
+        prompt, evidence = prepare(prompt, out)
+        (out / 'prompt.txt').write_text(prompt, encoding='utf-8')
+        if evidence:
+            overlays.append(evidence)
         oc = OpenCodeRunner(steps=self.s.dev_agent_steps, faults=FaultPlan(None), sandbox=True, implement=True,
                             ro_overlays=overlays, sandbox_extra_ro=self.s.sandbox_extra_ro,
                             sandbox_extra_rw=self.s.sandbox_extra_rw, provider_env=provider_env(self.s))
         r = oc.run(w.route_obj, prompt, wt, out, timeout, title)
         return WorkerResult(r.ok, r.error_class, r.error, r.model or w.route, r.text, list(r.notes),
-                            retry_after=getattr(r, "retry_after", None))
+                            retry_after=getattr(r, "retry_after", None), dispatch_state=r.dispatch_state)
 
 
 # --------------------------------------------------------------------------- task execution
@@ -1099,9 +1114,18 @@ def recover(db, plan_id: str, log=_log) -> int:
     n = 0
     for a in db.dev_attempts(plan_id):
         if a["status"] == "running":
-            db.finish_dev_attempt(a["id"], status="interrupted", failure_kind="infra", error_class="interrupted",
-                                  error="the orchestrator stopped during this attempt; work discarded",
-                                  finished_at=time.time())
+            from .admission import rejection
+            rounds = list(Path(a['dir']).glob('round-*'))
+            positive = rejection(rounds[0]) if len(rounds) == 1 and rounds[0].name == 'round-0' else None
+            if positive and not db.one('SELECT id FROM invocations WHERE link_id=?', (a['id'],)):
+                db.finish_dev_attempt(a['id'], status='admission-failed', failure_kind='admission',
+                                      error_class='request_error', error=positive['records'][-1]['error'],
+                                      detail=dict(a['detail'], admission_exempt=True, admission_evidence=positive),
+                                      finished_at=time.time())
+            else:
+                db.finish_dev_attempt(a["id"], status="interrupted", failure_kind="infra", error_class="interrupted",
+                                      error="the orchestrator stopped during this attempt; work discarded",
+                                      finished_at=time.time())
             n += 1
     for t in db.dev_tasks(plan_id):
         if t["status"] == "running":
@@ -1227,6 +1251,7 @@ def _give_up(db, settings, plan, tid, spec, impl_failures, aid, log) -> dict:
 
 def _execute(db, settings, plan: dict, task: dict, pool: WorkerPool, log, deadline: float | None = None,
              head: str | None = None) -> dict:
+    from .admission import charged, implementation_failure
     value = (plan.get("detail") or {}).get("rework")
     if value:
         deadline = min(deadline if deadline is not None else float("inf"), value["deadline"])
@@ -1237,8 +1262,8 @@ def _execute(db, settings, plan: dict, task: dict, pool: WorkerPool, log, deadli
         # An automatic whole-plan correction has one durable worker allowance per
         # child task, including attempts interrupted before their result was saved.
         attempt_limit = max(0, min(attempt_limit, value['automatic_limits']['dev_max_attempts'])
-                            - sum(a['engine'] != 'integration' for a in prior))
-    impl_failures = sum(1 for a in prior if a["failure_kind"] in ("implementation", "scope"))
+                            - sum(a['engine'] != 'integration' and charged(a) for a in prior))
+    impl_failures = sum(implementation_failure(a) for a in prior)
     if impl_failures >= settings.dev_max_impl_failures:
         return _give_up(db, settings, plan, tid, spec, impl_failures, None, log)
     prefer = pool.implementer(plan, spec) if isinstance(pool, WorkerPool) else None   # raises: no subscription
@@ -1284,6 +1309,9 @@ def _execute(db, settings, plan: dict, task: dict, pool: WorkerPool, log, deadli
                            deadline)
         if outcome == "implemented":
             return _finish(db, plan, tid, "implemented", aid, log)
+        if outcome == 'admission':
+            db.set_dev_task(plan['id'], tid, 'pending', 'pre-inference admission failed; implementation allowance unchanged')
+            return _finish(db, plan, tid, 'admission-failed', aid, log)
         if outcome == "infra":
             excluded.add(w.route)
             continue
@@ -1331,8 +1359,22 @@ def _attempt(db, settings, plan, spec, w, pool, aid, adir, gitdir, wt, start, ba
             res.error_class = "deadline"       # cut short by the call's budget, not the worker's fault
         model = res.model or model
         rec = {"round": round_, "worker_ok": res.ok, "error_class": res.error_class, "error": res.error,
-               "model": res.model, "notes": res.notes, "response": str(rdir / "response.txt")}
+               "model": res.model, "notes": res.notes, "response": str(rdir / "response.txt"),
+               "dispatch_state": res.dispatch_state}
         detail["rounds"].append(rec)
+        if not res.ok and res.error_class == 'request_error':
+            from .admission import rejection
+            positive = rejection(rdir) if res.dispatch_state == 'pre-inference-rejected' else None
+            exempt = round_ == 0 and positive is not None
+            detail.update(admission_exempt=exempt, admission_evidence=positive)
+            pool.release(w, False, res, time.monotonic() - t0)
+            db.finish_dev_attempt(aid, status='admission-failed' if exempt else 'dispatch-failed',
+                                  failure_kind='admission' if exempt else 'implementation',
+                                  error_class=res.error_class, error=res.error, actual_model=model, repairs=round_,
+                                  finished_at=time.time(), detail=detail)
+            log('  pre-inference admission failed; no implementation attempt charged' if exempt else
+                '  request failed after a confirmed or uncertain dispatch; attempt remains charged')
+            return 'admission' if exempt else 'implementation'
         if not res.ok and res.error_class == 'insufficiently_prepared':
             pool.release(w, False, res, time.monotonic()-t0)
             db.finish_dev_attempt(aid, status='needs-preparation', failure_kind='planning', error_class=res.error_class,
@@ -1381,10 +1423,13 @@ def _attempt(db, settings, plan, spec, w, pool, aid, adir, gitdir, wt, start, ba
             return "implementation"
         if not ch["files"]:
             pool.release(w, True, res, time.monotonic() - t0)
-            db.finish_dev_attempt(aid, status="no-change", failure_kind="implementation", error_class="no-change",
-                                  error="the worker made no changes", actual_model=model, repairs=round_,
+            ran = res.ok or bool(res.text)
+            db.finish_dev_attempt(aid, status="no-change" if ran else 'dispatch-failed', failure_kind="implementation",
+                                  error_class="no-change" if ran else res.error_class,
+                                  error="the worker made no changes" if ran else res.error,
+                                  actual_model=model, repairs=round_,
                                   finished_at=time.time(), detail=detail)
-            log("  the worker made no changes")
+            log("  the worker made no changes" if ran else '  worker dispatch failed or uncertain; attempt remains charged')
             return "implementation"
         v = verify(gitdir, rdir, spec["verify"], settings.dev_verify_timeout)
         rec["verification"] = v
@@ -1815,7 +1860,7 @@ def execute_plan(db, settings, plan_ref: str | None = None, max_seconds: float |
                         db.set_dev_task(plan["id"], tid, "pending", f"internal error: {exc!r}"[:500])
                         r = {"task": tid, "status": "pending", "outcome": "error"}
                     executed.append({k: r.get(k) for k in ("task", "status", "outcome")})
-                    if r.get("outcome") in ("no-capacity", "paused", "attempts-exhausted") and stop is None:
+                    if r.get("outcome") in ("no-capacity", "paused", "attempts-exhausted", "admission-failed") and stop is None:
                         stop = r["outcome"]                               # finish what runs; start nothing new
                 integrations += integrate_pending(db, settings, db.dev_plan(plan["id"]), log)
         status = plan_status(db, plan["id"])
@@ -1999,6 +2044,12 @@ def status_report(db, plan_ref: str | None = None) -> str:
         L += ["", "worker timeline (s from first dispatch):"] + [
             f"  {a['task_id']:<8} {a['started_at'] - t0:7.1f} -> {a['finished_at'] - t0:7.1f}  {a['status']:<15} {a['worker']}"
             for a in timeline]
+        from .admission import charged
+        exempt = [a for a in timeline if not charged(a)]
+        if exempt:
+            L.append(f'pre-inference admission failures: {len(exempt)}; implementation allowances not charged')
+            L.extend(f"  {a['id']}: additive correction; original {a['status']} retained"
+                     for a in exempt if a.get('correction'))
     nxt = {"planned": "nicks dev execute", "executing": "nicks dev execute",
            "needs-decomposition": "split the failed task: nicks dev amend <plan> --replace <task> --reason ... --file ...",
            "blocked": "human attention: a task failed at the decomposition limit or its worktree could not be built",

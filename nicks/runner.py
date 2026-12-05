@@ -386,6 +386,7 @@ class RunResult:
     response_bytes: int = 0
     model: str | None = None
     notes: list = field(default_factory=list)
+    dispatch_state: str = 'uncertain'
 
 
 def kill_process_group(proc: subprocess.Popen) -> None:
@@ -407,11 +408,20 @@ def run_supervised(cmd, cwd, env, stdin_text: str, raw_path: Path, err_path: Pat
     process group) on timeout or stop. Returns (exit_code, timed_out, interrupted, pid)."""
     timed_out = interrupted = False
     deadline = time.monotonic() + timeout
+    from .request_context import record
+    record(raw_path.parent, 'dispatch-uncertain', prompt_sha256=__import__('hashlib').sha256(stdin_text.encode()).hexdigest())
     with open(raw_path, "wb") as fo, open(err_path, "wb") as fe:
         proc = subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.PIPE, stdout=fo, stderr=fe,
                                 env=env, start_new_session=True)
         with lock:
             registry.add(proc)
+        try:
+            record(raw_path.parent, 'dispatch-confirmed', pid=proc.pid)
+        except BaseException:
+            kill_process_group(proc)
+            with lock:
+                registry.discard(proc)
+            raise
 
         def feed():
             try:
@@ -555,6 +565,12 @@ class OpenCodeRunner:
                 cfg.setdefault('providers', {}).setdefault(route.provider, {}).setdefault('models', {}).setdefault(
                     route.model, {})['body'] = self.model_body
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg)
+            from .request_context import admit
+            (out_dir / 'prompt.txt').write_text(prompt, encoding='utf-8')
+            error = admit(prompt, out_dir, [cmd, cfg])
+            if error:
+                return RunResult(ok=False, error_class='request_error', error=error,
+                                 dispatch_state='pre-inference-rejected')
             home = None
             if self.sandbox:
                 home = out_dir / "sandbox-home"
@@ -565,6 +581,12 @@ class OpenCodeRunner:
             # `opencode run` takes its project root from $PWD, not the process cwd (verified on v2.2.5).
             # Without this, workers would see whatever directory `nicks` was launched from.
             env["PWD"] = str(cwd)
+            error = admit(prompt, out_dir, [cmd, cfg])
+            if error:
+                if home is not None:
+                    shutil.rmtree(home, ignore_errors=True)
+                return RunResult(ok=False, error_class='request_error', error=error,
+                                 dispatch_state='pre-inference-rejected')
             try:
                 if proxy:
                     proxy.start()
@@ -580,6 +602,8 @@ class OpenCodeRunner:
             from .evil import scrub_login_secrets
             scrub_login_secrets([raw_path, err_path], keys, window=12)
         res = self._finish(raw_path, err_path, out_dir, rc, timed_out, interrupted, t0, pid, timeout, bool(fault), cwd)
+        if pid is not None:
+            res.dispatch_state = 'confirmed'
         if not fault and (self.provider_env.get(route.provider) or route.adapter == "openai"):
             _apply_proxy_log(res, out_dir / "proxy.jsonl")
             if not route.identity_known and (res.model == route.model or not res.model):

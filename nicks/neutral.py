@@ -390,9 +390,14 @@ class ClaudeRunner:
 
     @telemetry.instrument("claude", lambda s, a: "anthropic", lambda s, a: a["model"], "out_dir")
     def run(self, model: str, prompt: str, snapshot: Path, out_dir: Path, timeout: float) -> EvilResult:
-        check_claude_subscription()
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+        from .request_context import admit
+        error = admit(prompt, out_dir, self.command(model))
+        if error:
+            return EvilResult(ok=False, error_class='request_error', error=error,
+                              dispatch_state='pre-inference-rejected')
+        check_claude_subscription()
         from .billing import BillingBlocked, require
         try:
             require("anthropic", model)              # BEFORE inference; fail-closed
@@ -417,6 +422,13 @@ class ClaudeRunner:
             os.chmod(jailed_cred, 0o600)
             cmd = wrap(cmd, snapshot=snapshot, home=home, binary=self.binary,
                        extra_ro=self.extra_ro, extra_rw=self.extra_rw)
+        error = admit(prompt, out_dir, cmd)
+        if error:
+            shutil.rmtree(workdir, ignore_errors=True)
+            if home is not None:
+                shutil.rmtree(home, ignore_errors=True)
+            return EvilResult(ok=False, error_class='request_error', error=error,
+                              dispatch_state='pre-inference-rejected')
         rc, timed_out, _, _ = run_supervised(cmd, snapshot, env, prompt, raw, err, timeout, None, self._procs, self._lock)
         shutil.rmtree(workdir, ignore_errors=True)
         if home is not None:
@@ -456,6 +468,7 @@ class ClaudeRunner:
             r.error_class, r.error = "empty", "Claude Code produced no text"
         else:
             r.ok = True
+        r.dispatch_state = 'confirmed'
         return r
 
 

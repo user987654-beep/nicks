@@ -337,7 +337,8 @@ def _resume(db, settings, plan_id, ledger, log):
             raise dev.DevError('canonical head changed before correction')
         attempts = db.dev_attempts(plan_id, cycle['task'])
         old = {a['id'] for a in c['original_attempts']}
-        used = sum(a['id'] not in old and a['engine'] != 'integration' for a in attempts)
+        from .admission import charged
+        used = sum(a['id'] not in old and a['engine'] != 'integration' and charged(a) for a in attempts)
         s.dev_max_attempts = max(0, s.dev_max_attempts-used)
         if not s.dev_max_attempts:
             return _stop(db, plan_id, ledger, 'correction worker attempt allowance exhausted')
@@ -359,7 +360,12 @@ def _resume(db, settings, plan_id, ledger, log):
                                   + '\nCorrect only these findings within the original scope. Preserve all requirements.')
         cycle['status'] = 'implementing'
         _save(db, plan_id, ledger)
-        dev._execute(db, s, plan, work, pool, log, c['deadline'], c['parent']['head'])
+        outcome = dev._execute(db, s, plan, work, pool, log, c['deadline'], c['parent']['head'])
+        if outcome.get('outcome') == 'admission-failed':
+            cycle.update(status='admission-blocked',
+                         reason='pre-inference admission failed; resume the same reservation; no worker allowance consumed')
+            _save(db, plan_id, ledger)
+            return
         task = _task(db, plan_id, cycle['task'])
     if task['status'] == 'implemented':
         dev.integrate_task(db, s, plan, task, log)

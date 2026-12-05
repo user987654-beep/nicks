@@ -284,6 +284,8 @@ class DB:
             self.conn.executescript(SCHEMA)
             from .telemetry import SCHEMA as TELEMETRY_SCHEMA
             self.conn.executescript(TELEMETRY_SCHEMA)        # per-invocation usage telemetry (nicks/telemetry.py)
+            from .admission import SCHEMA as ADMISSION_SCHEMA
+            self.conn.executescript(ADMISSION_SCHEMA)
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(attempts)")}
             if "actual_model" not in cols:      # migration for journals created before hybrid Councils
                 self.conn.execute("ALTER TABLE attempts ADD COLUMN actual_model TEXT")
@@ -357,6 +359,10 @@ class DB:
         rows = self.all(q + " ORDER BY started_at, n", tuple(a))
         for r in rows:
             r["detail"] = json.loads(r["detail"]) if r["detail"] else {}
+            correction = self.one('SELECT * FROM dev_attempt_corrections WHERE attempt_id=?', (r['id'],))
+            if correction:
+                correction['evidence'] = json.loads(correction['evidence'])
+                r['correction'] = correction
         return rows
 
     def start_dev_attempt(self, row: dict) -> None:

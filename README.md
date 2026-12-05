@@ -62,7 +62,38 @@ nicks config show
 
 The default Hybrid mode also permits free/local routes. Use `nicks config set mode hybrid` to enable it.
 
-## v0.3.2: bounded evidence and recovery
+## v0.3.3: bounded development context and admission recovery
+
+Architect, automatic rework and implementation requests retain large original requirements,
+verdicts and amendment history in immutable, SHA-256 indexed evidence. File-capable models get
+read-only mounts inside their execution sandboxes. Tool-less workers receive every original
+page through the orchestrator and can retrieve their archived private notes. Private holdout
+files are not added to worker evidence. Small requests remain inline.
+
+Admission measures the complete prompt and serialized runner metadata, including Unicode and
+JSON escaping. The 600,000-byte/character limit reserves 60,000 for downstream framing. An
+index or accumulated notes cannot silently replace or truncate the original obligations.
+
+A local rejection before model dispatch is recorded as `admission-failed`, with no implementation
+charge. Confirmed and uncertain dispatches remain charged; an executed worker that makes no
+changes still consumes its attempt. Automatic correction reservations resume in place, keeping
+their original limits and deadline.
+
+Inspect historical 0.3.2 size-gate failures in the original journal without running models:
+
+```sh
+NICKS_HOME=/original/engine_state nicks dev recover-admission PLAN
+```
+
+The command reports `recoverable` only with positive local rejection evidence and a matching
+oversized archived prompt, or a new durable admission record. Missing or contradictory evidence
+leaves the attempt charged. After inspecting the report, add `--apply` to append the correction.
+Original attempts, errors, timestamps and events remain intact. Repeating the operation is safe.
+It restores only wrongly consumed implementation eligibility; it does not reset model retries,
+deadlines or correction limits. To verify a backup first, point `NICKS_HOME` at a disposable SQLite
+backup and pass `--evidence-root /copied/plan-directory`.
+
+### Existing judicial recovery
 
 Large review briefs and historical diffs are delivered as immutable, hash-checked evidence.
 Every request includes instructions, indexes, metadata and private notes in its 600,000-byte
@@ -84,7 +115,7 @@ After this release is published, upgrade the checkout used by the installer:
 
 ```sh
 git fetch origin --tags
-git switch --detach v0.3.2
+git switch --detach v0.3.3
 ./install.sh
 nicks --version
 ```

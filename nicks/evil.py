@@ -397,6 +397,7 @@ class EvilResult:
     model: str | None = None              # the model Codex actually used (from its session rollout)
     notes: list = field(default_factory=list)
     used_extra_usage: bool = False        # the provider reported billing this run to extra usage / credits
+    dispatch_state: str = 'uncertain'     # pre-inference-rejected | confirmed | uncertain
 
 
 def write_back_credentials(orig: bytes, jailed: Path, real: Path, what: str) -> list[str]:
@@ -463,18 +464,19 @@ class CodexRunner:
 
     @telemetry.instrument("codex", lambda s, a: "openai", lambda s, a: s.model, "out_dir")
     def run(self, prompt: str, snapshot: Path, out_dir: Path, timeout: float, resume_thread: str | None = None,
-            session_store: Path | None = None) -> EvilResult:
+            session_store: Path | None = None, context_delivery: bool = False) -> EvilResult:
         """`session_store` (Stake-Based Design Debate): a host directory that keeps this conversation's Codex session
         rollouts between jailed runs (never the login); `resume_thread` continues that session (`codex exec resume`)."""
         out_dir.mkdir(parents=True, exist_ok=True)
+        from .request_context import prepare, admit
+        evidence = None
+        if context_delivery:
+            prompt, evidence = prepare(prompt, out_dir)
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
-        from .evidence_delivery import budget
-        try:
-            budget(prompt)
-        except ValueError as exc:
-            (out_dir / 'response.txt').write_text('')
-            return EvilResult(ok=False, error_class='request_error',
-                              error='native prompt admission: ' + str(exc))
+        error = admit(prompt, out_dir, [self.model, self.extra_args])
+        if error:
+            return EvilResult(ok=False, error_class='request_error', error=error,
+                              dispatch_state='pre-inference-rejected')
         check_subscription_auth()
         from .billing import BillingBlocked, require
         try:
@@ -527,10 +529,16 @@ class CodexRunner:
             ro = [pkg] if (pkg / "codex-resources").is_dir() else [Path(self.binary).parent]
             cmd = wrap(cmd, snapshot=snapshot, home=home, binary=self.binary,
                        extra_ro=ro + self.extra_ro, extra_rw=self.extra_rw,
-                       writable=self.writable, ro_overlays=self.ro_overlays)
+                       writable=self.writable, ro_overlays=self.ro_overlays + ([evidence] if evidence else []))
         else:
             env["CODEX_HOME"] = str(codex_home())
             cmd += ["-o", str(last_msg_host), *([resume_thread] if resume_thread else []), "-"]
+        error = admit(prompt, out_dir, cmd)
+        if error:
+            if home is not None:
+                shutil.rmtree(home, ignore_errors=True)
+            return EvilResult(ok=False, error_class='request_error', error=error,
+                              dispatch_state='pre-inference-rejected')
         rc, timed_out, _, _ = run_supervised(cmd, snapshot, env, prompt, raw, err, timeout, None,
                                              self._procs, self._lock)
         secrets_ = login_secrets((codex_home() / "auth.json").read_bytes())
@@ -562,7 +570,8 @@ class CodexRunner:
             text = "\n".join(parsed["unparsed"])    # never silently drop output we could not parse
         (out_dir / "response.txt").write_text(text, encoding="utf-8")
         r = EvilResult(ok=False, exit_code=rc, thread_id=parsed["thread_id"], tokens_in=parsed["tokens_in"],
-                       tokens_out=parsed["tokens_out"], commands=parsed["commands"], notes=notes, model=model)
+                       tokens_out=parsed["tokens_out"], commands=parsed["commands"], notes=notes, model=model,
+                       dispatch_state='confirmed')
         stderr_tail = err.read_bytes()[-600:].decode("utf-8", errors="replace").strip()
         if timed_out:
             r.error_class, r.error = "timeout", f"no completion within {timeout:.0f}s; Codex killed"

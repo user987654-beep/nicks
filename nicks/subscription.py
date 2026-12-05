@@ -143,4 +143,5 @@ class CouncilRunner:
                          raw_sha256=sha256_file(raw) if raw.exists() else None,
                          response_sha256=sha256_file(resp) if resp.exists() else None,
                          response_bytes=resp.stat().st_size if resp.exists() else 0, notes=list(res.notes),
-                         text=resp.read_text(encoding="utf-8") if resp.exists() else "")
+                         text=resp.read_text(encoding="utf-8") if resp.exists() else "",
+                         dispatch_state=res.dispatch_state)

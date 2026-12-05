@@ -231,8 +231,9 @@ def page_request(manifest, root_hash, purpose, notes, page, content, *, start=0,
         part = remaining[:count]
         end = start + len(part.encode('utf-8'))
         span = None if start == 0 and end == len(raw) else [start, end]
-        return (_request(manifest, root_hash, purpose, notes, page, part, receipts=receipts,
-                         task_contract=task_contract, page_range=span), span)
+        from .request_context import check, RUNNER_RESERVE
+        return (check(_request(manifest, root_hash, purpose, notes, page, part, receipts=receipts,
+                               task_contract=task_contract, page_range=span), pending_metadata=RUNNER_RESERVE), span)
     try:
         return render(len(remaining))
     except ValueError:
@@ -454,7 +455,8 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
 
         def call(prompt, kind, page=None, span=None):
             nonlocal pinned, tokens_in, tokens_out
-            budget(prompt)
+            from .request_context import check, RUNNER_RESERVE
+            check(prompt, pending_metadata=RUNNER_RESERVE)
             if deadline is not None and time.monotonic() >= deadline:
                 raise DeliveryError('delivery time budget exhausted; acknowledged progress is resumable')
             # Never overwrite abandoned or accepted executions when resuming.
