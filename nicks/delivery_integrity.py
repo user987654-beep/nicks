@@ -1,4 +1,4 @@
-"""Standalone v2 evidence delivery receipt validation.
+"""Evidence delivery receipt validation (v2 and additive v3 range/task records).
 
 ``make_scope(job_id, artifact, round, member, stage, purpose)`` builds the
 caller-authoritative scope. ``make_step`` creates a v2 step record from actual
@@ -59,8 +59,8 @@ def _originals(manifest):
 
 def make_step(scope, manifest_hash, model, provider, sequence, previous_sha256,
               execution_dir, kind, page, prompt: bytes, response: bytes,
-              page_payload: bytes | None, manifest):
-    """Build a v2 accepted record; callers persist prompt/response unchanged."""
+              page_payload: bytes | None, manifest, *, view_hash=None, page_range=None):
+    """Build an accepted record; extensions retain the original scope/manifest."""
     scope = _scope(scope)
     if kind not in ('page', 'requests', 'final'):
         raise IntegrityError('unknown step kind')
@@ -75,13 +75,16 @@ def make_step(scope, manifest_hash, model, provider, sequence, previous_sha256,
         raise IntegrityError('page step requires a known page and payload')
     if kind != 'page' and (page is not None or page_payload is not None):
         raise IntegrityError('non-page step cannot name page content')
-    return {'version': VERSION, 'scope': scope, 'manifest': manifest_hash,
+    record = {'version': VERSION, 'scope': scope, 'manifest': manifest_hash,
             'model': model, 'provider': provider, 'sequence': sequence,
             'previous_sha256': previous_sha256, 'execution_dir': execution_dir,
             'kind': kind, 'page': page,
             'page_sha256': sha256(page_payload) if page_payload is not None else None,
             'originals': _originals(manifest), 'prompt_sha256': sha256(prompt),
             'response_sha256': sha256(response)}
+    if view_hash is not None or page_range is not None:
+        record.update(version=3, view=view_hash, page_range=page_range)
+    return record
 
 
 def _read_text(path):
@@ -92,8 +95,8 @@ def _read_text(path):
 
 
 def validate_steps(bundle_dir, expected_manifest_hash, expected_scope, model, provider,
-                   expected_steps, records):
-    """Validate ordered accepted v2 records against explicit caller expectations.
+                   expected_steps, records, *, view=None):
+    """Validate ordered accepted records against explicit caller expectations.
 
     ``records`` are dicts pairing ``record`` with ``directory`` (a step folder).
     ``expected_steps`` is the caller's ordered list of kind/page objects; page
@@ -101,8 +104,16 @@ def validate_steps(bundle_dir, expected_manifest_hash, expected_scope, model, pr
     """
     scope = _scope(expected_scope)
     manifest = load_bundle(Path(bundle_dir), expected_manifest_hash, scope['artifact'])
-    page_map = {p['id']: p for p in manifest['pages']}
-    original_map = {d['id']: d for d in manifest['documents']}
+    if view:
+        expanded = load_bundle(Path(view[0]), view[2], scope['artifact'])
+        docs = expanded['documents']
+        if (expanded != view[1] or expanded['page_bytes'] != manifest['page_bytes']
+                or len(docs) != len(manifest['documents']) + 1
+                or docs[:-1] != manifest['documents'] or not docs[-1]['required']):
+            raise IntegrityError('task evidence changed original document identities')
+        task = (Path(view[0]) / 'sources' / docs[-1]['sha256']).read_bytes()
+        if scope['purpose'] not in (sha256(task), task.decode('utf-8')):
+            raise IntegrityError('task evidence differs from caller purpose')
     if not isinstance(expected_steps, list) or not isinstance(records, list) or len(expected_steps) != len(records):
         raise IntegrityError('accepted step sequence is missing, duplicated, or reordered')
     previous = None
@@ -116,8 +127,19 @@ def validate_steps(bundle_dir, expected_manifest_hash, expected_scope, model, pr
         if not isinstance(entry, dict) or set(entry) != {'record','directory'}:
             raise IntegrityError('invalid record input')
         step, directory = entry['record'], Path(entry['directory'])
-        if not isinstance(step, dict) or set(step) != required_fields or step.get('version') != VERSION:
+        if not isinstance(step, dict):
+            raise IntegrityError('invalid delivery receipt')
+        version = step.get('version')
+        fields = required_fields | ({'view', 'page_range'} if version == 3 else set())
+        if set(step) != fields or version not in (2, 3):
             raise IntegrityError('unknown or mixed delivery receipt schema')
+        active, source = manifest, Path(bundle_dir)
+        if version == 3 and step['view'] is not None:
+            if not view or step['view'] != view[2]:
+                raise IntegrityError('task evidence view mismatch')
+            source, active = Path(view[0]), view[1]
+        active_pages = {p['id']: p for p in active['pages']}
+        active_originals = {d['id']: d for d in active['documents']}
         if step['scope'] != scope or step['manifest'] != expected_manifest_hash:
             raise IntegrityError('delivery scope or manifest mismatch')
         if step['model'] != model or step['provider'] != provider:
@@ -134,7 +156,7 @@ def validate_steps(bundle_dir, expected_manifest_hash, expected_scope, model, pr
         if kind not in ('page','requests','final') or (step['kind'], step['page']) != (kind, page):
             raise IntegrityError('unexpected step kind or page')
         originals = step['originals']
-        if not isinstance(originals, list) or originals != _originals(manifest):
+        if not isinstance(originals, list) or originals != _originals(active):
             raise IntegrityError('original document associations mismatch')
         wanted_originals = expected.get('originals')
         if wanted_originals is not None and [x['document'] for x in originals] != wanted_originals:
@@ -143,23 +165,35 @@ def validate_steps(bundle_dir, expected_manifest_hash, expected_scope, model, pr
         prompt_raw, response_raw = prompt_path.read_bytes(), response_path.read_bytes()
         prompt = _read_text(prompt_path)
         _read_text(response_path)
+        from .evidence_bundle import check_request
+        check_request(prompt)
         if sha256(prompt_raw) != step['prompt_sha256'] or sha256(response_raw) != step['response_sha256']:
             raise IntegrityError('prompt/response byte hash mismatch')
         if kind == 'page':
-            if page not in page_map:
+            if page not in active_pages:
                 raise IntegrityError('unknown expected page')
-            content = read_page(Path(bundle_dir), manifest, page)
+            content = read_page(source, active, page)
             payload = content.encode('utf-8')
+            span = step.get('page_range')
+            if span is not None:
+                if (not isinstance(span, list) or len(span) != 2 or
+                        any(type(x) is not int for x in span) or not 0 <= span[0] < span[1] <= len(payload)):
+                    raise IntegrityError('invalid page byte range')
+                framing = f'PAGE BYTE RANGE: {span[0]}:{span[1]} of {len(payload)} UTF-8 bytes;'
+                if framing not in prompt:
+                    raise IntegrityError('actual prompt lacks exact byte range')
+                payload = payload[span[0]:span[1]]
+                content = payload.decode('utf-8', 'strict')
             if sha256(payload) != step['page_sha256']:
                 raise IntegrityError('page payload hash mismatch')
             frame = f'ORIGINAL EVIDENCE PAGE {page} BEGIN\n{content}\nORIGINAL EVIDENCE PAGE END'
             if frame not in prompt:
                 raise IntegrityError('actual prompt lacks exact original page frame')
-            for ident in {d['id'] for d in manifest['documents'] if page in d['pages']}:
-                raw = (Path(bundle_dir) / 'sources' / original_map[ident]['sha256']).read_bytes()
-                if sha256(raw) != original_map[ident]['sha256']:
+            for ident in {d['id'] for d in active['documents'] if page in d['pages']}:
+                raw = (source / 'sources' / active_originals[ident]['sha256']).read_bytes()
+                if sha256(raw) != active_originals[ident]['sha256']:
                     raise IntegrityError('original source hash mismatch')
-        elif step['page_sha256'] is not None:
+        elif step['page_sha256'] is not None or step.get('page_range') is not None:
             raise IntegrityError('non-page record has page payload hash')
         previous = sha256(canonical(step))
         receipt_hashes.append(previous)

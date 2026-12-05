@@ -62,6 +62,36 @@ nicks config show
 
 The default Hybrid mode also permits free/local routes. Use `nicks config set mode hybrid` to enable it.
 
+## v0.3.2: bounded evidence and recovery
+
+Large review briefs and historical diffs are delivered as immutable, hash-checked evidence.
+Every request includes instructions, indexes, metadata and private notes in its 600,000-byte
+and 600,000-character budget. Pages shrink to the available space without changing original
+page identities. If mandatory notes or metadata cannot fit, delivery stops explicitly.
+
+Resume an interrupted judicial job in its original state, including a failure during Good
+Nick's initial investigation before any round exists:
+
+```sh
+NICKS_HOME=/original/engine_state nicks nickquisition run JOB
+```
+
+Accepted receipts, archived attempts, reviewer identity and acknowledgment retry allowances
+are retained. No replacement candidate or development rerun is needed. `nickquisition scale`
+is only for eligible historical rounds that already exist. Automatic rework behavior is unchanged.
+
+After this release is published, upgrade the checkout used by the installer:
+
+```sh
+git fetch origin --tags
+git switch --detach v0.3.2
+./install.sh
+nicks --version
+```
+
+Keep the original `NICKS_HOME` and evidence archives. Pip installations can reinstall from the
+updated checkout with `python3 -m pip install --upgrade .`.
+
 ## Use it
 
 In Claude Code, start with `/nicks dev "Describe the feature"`. In Codex CLI, use the installed `nicks` skill. The underlying CLI is the same:

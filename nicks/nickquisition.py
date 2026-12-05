@@ -535,7 +535,8 @@ def ensure_phase_a(db, job_id: str, settings, runners: dict, good_model: str | N
     real = lambda runs: [r for r in runs if r["error_class"] != "billing_gate"]   # gate refusals contacted no one
     def unfinished(runs):
         return not runs or (not any(r['status'] == 'ok' for r in runs)
-                            and runs[-1]['status'] in ('running', 'interrupted'))
+                            and (runs[-1]['status'] in ('running', 'interrupted')
+                                 or runs[-1]['error_class'] == 'evidence'))
     if unfinished(real(db.adversary_runs(job_id, "attack", member="evil"))):
         log("Phase A: Evil Nick's blind attack")
         r = evil.attack(db, job_id, runners["evil"], settings.evil_timeout, settings)
@@ -1355,10 +1356,30 @@ def run_independent(db, job_id, settings, runners, *, test_cmd=None, log=lambda 
             prompt = ROLE["good"] + "\n" + prompt + "\nCouncil evidence:\n" + "\n\n".join(text for _, _, text in council_responses(db, job_id))
             if cfg:
                 prompt = cfg["good_investigation"]
+            # This stage precedes any judicial round. Recover its exact attributed
+            # request under the same job; scale_round is neither needed nor valid.
+            for prior in db.adversary_runs(job_id, 'investigation', member='good'):
+                original = Path(prior['dir']) / 'original-prompt.txt'
+                if not original.exists():
+                    original = Path(prior['dir']) / 'prompt.txt'
+                if not original.exists():
+                    raise NickquisitionError('initial investigation lacks its original request; restore the archive')
+                raw = original.read_bytes()
+                if sha256_bytes(raw) != prior['prompt_sha256']:
+                    raise NickquisitionError('saved initial investigation prompt hash mismatch')
+                if cfg and raw != cfg['good_investigation'].encode('utf-8'):
+                    raise NickquisitionError('initial investigation differs from frozen judicial instructions')
+                prompt = raw.decode('utf-8')
+                break
+            for prior in db.adversary_runs(job_id, 'investigation', member='good'):
+                if prior['status'] == 'running':
+                    db.execute("UPDATE adversary_runs SET status='interrupted', error_class='interrupted', "
+                               "finished_at=? WHERE id=?", (time.time(), prior['id']))
             run = _execute(db, job, "good", "investigation", prompt, runners["good"], "role", None,
                            settings.nq_timeout)
         if run["status"] != "ok":
-            raise NickquisitionError("Good Nick's independent investigation failed: " + str(run.get("error")))
+            raise NickquisitionError("Good Nick's independent investigation failed: " + str(run.get("error"))
+                                    + "; resume the same job with nickquisition run " + job_id)
         if not db.latest_decision(job_id, "good", "provisional"):
             # This is a provisional assessment, not a ballot; its decision label is deliberately non-final.
             record_decision(db, job_id, "provisional", "needs-investigation",

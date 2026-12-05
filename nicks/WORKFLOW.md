@@ -213,6 +213,9 @@ Before running a review:
    so each independent subscription judge reads bounded original pages and records delivery receipts. Manual
    submission cannot bypass those receipts. Resume with the same command; an explicit `nickquisition scale <job>`
    continues an intact previous INCOMPLETE round with no ballots, preserving its artifact and old results.
+   A failure during Good's initial investigation can precede every round. Resume that same job with
+   `nickquisition run <job>` in its original `NICKS_HOME`; do not use `scale`, rerun development or create
+   a replacement candidate. Original requests, accepted receipts and retry allowances remain bound to the job.
    For ordinary inline jobs, read the **whole** EVIDENCE file. It is exactly what Evil and Neutral Nick receive. Write your deliberation
    (any format):
    - answer Evil Nick's challenge and Neutral Nick's review on evidence;

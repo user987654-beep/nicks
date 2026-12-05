@@ -492,12 +492,13 @@ def review(db, job_id: str, settings, runners: dict, *, good_model: str | None =
         evil_models = {r["model"] for r in db.adversary_runs(job_id, member="evil") if r["model"] and r["model"] != "codex default"}
         avoid = evil_models | ({good_model} if good_model else set())
         failed = {r["model"] for r in neutral_runs(db, job_id) if r["status"] == "failed"
-                  and r["error_class"] != "billing_gate"}            # a gate refusal says nothing about the model
+                  and r["error_class"] not in ("billing_gate", "evidence")}            # a gate refusal says nothing about the model
         sels = db.neutral_selections(job_id)
         if sels and (sels[-1]["run_id"] is None or
-                     next((r for r in neutral_runs(db, job_id) if r["id"] == sels[-1]["run_id"]), {}).get("status") == "interrupted"):
+                     next((r for r in neutral_runs(db, job_id) if r["id"] == sels[-1]["run_id"]), {}).get("status") == "interrupted" or
+                     next((r for r in neutral_runs(db, job_id) if r["id"] == sels[-1]["run_id"]), {}).get("error_class") == "evidence"):
             sel = sels[-1]                           # same draw, retried after an interruption: no redraw
-            log(f"reusing selection #{sel['id']} ({sel['provider']}/{sel['model']}) after an interrupted run")
+            log(f"reusing selection #{sel['id']} ({sel['provider']}/{sel['model']}) after interrupted evidence delivery")
         elif sels:
             last = next(r for r in neutral_runs(db, job_id) if r["id"] == sels[-1]["run_id"])
             sel = select(db, job_id, settings, avoid=avoid, exclude=failed, reason="fallback", replaces_run=last["id"],
@@ -549,6 +550,10 @@ def review(db, job_id: str, settings, runners: dict, *, good_model: str | None =
             if res.ok:
                 break
             log(f"run {run['id']} failed ({res.error_class}: {(res.error or '')[:160]})")
+            if res.error_class == 'evidence':
+                # Packaging/receipt failure is not model unavailability. Keep this
+                # draw and its durable delivery/retry state for explicit recovery.
+                break
             _record_failure(db, sel["provider"], sel["model"], res.error_class or "runtime", res.error or "")
             if attempts >= settings.neutral_max_attempts:
                 break

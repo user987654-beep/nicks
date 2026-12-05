@@ -6,7 +6,7 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "a801e556998534738f49c2abb06ef3b72f8dad9769b2cf367d9f32e7965095be"
+      "sha256": "e7621693be690ae26a5dbe092d686428e55f4f5a71e07d207fd4f607f3656b9f"
     },
     "bin/nicks": {
       "mode": "100755",
@@ -42,11 +42,11 @@
     },
     "nicks/WORKFLOW.md": {
       "mode": "100644",
-      "sha256": "b333d9624f19912d26a3769aa016dd3125e2289de9e1c55065bb089db0676e23"
+      "sha256": "2cb59d08067ca7d6eeb1ae02a1fad91cbcba865c0f0f45cbe0b3aabbc201dd0f"
     },
     "nicks/__init__.py": {
       "mode": "100644",
-      "sha256": "2d1d054c60461199a2f9ca83ff4e1650f3c5fa7f8ff3cf0d4a80841470970a30"
+      "sha256": "9b8946f77f175be2c861da8ed15cc0e6023e660ff21f52962b1edcc66038c6e1"
     },
     "nicks/__main__.py": {
       "mode": "100644",
@@ -98,7 +98,7 @@
     },
     "nicks/delivery_integrity.py": {
       "mode": "100644",
-      "sha256": "d673e29f1a2d877756a733cf34c34e19cceb71317e9b9f5638a1210f27cbcd65"
+      "sha256": "40f4bfbc9572da8dd33c53704a79753f5544215f90c84c5914ddb9f8a27959cc"
     },
     "nicks/dev.py": {
       "mode": "100644",
@@ -114,7 +114,7 @@
     },
     "nicks/evidence_delivery.py": {
       "mode": "100644",
-      "sha256": "ebe30ff690ee614691daa57e78943ae6ed3b6a99174b3db482bae5fd6aeb66f2"
+      "sha256": "851d62ac2f8863af82b88dac40030e2def8bc67d5588fa2d08aa4f90ccb3bcf6"
     },
     "nicks/evidence_sources.py": {
       "mode": "100644",
@@ -150,11 +150,11 @@
     },
     "nicks/neutral.py": {
       "mode": "100644",
-      "sha256": "807a2ee4d73c00a42a7d9506d57edf5f19a99a7e4f4db802dedc3719ed091dc9"
+      "sha256": "d015cb39331583b80b0156a097090ee68635ba8079718a773ee2170c7eca7490"
     },
     "nicks/nickquisition.py": {
       "mode": "100644",
-      "sha256": "f11681aac21f52a1349c0e5d529a32e762254d26b71693babb3fc48ad55872f3"
+      "sha256": "238c017091e52041a3f21b720826d74c74d3728d11ecd8d18d20958cc4a6ffaa"
     },
     "nicks/nq_live.py": {
       "mode": "100644",
@@ -246,7 +246,7 @@
     },
     "pyproject.toml": {
       "mode": "100644",
-      "sha256": "db5258f45b9ea9aa672ac28f9de0ba4b70a02095bba6a66faffccb2613dfb51d"
+      "sha256": "c395ec23319366a9e335fb32879c04b326f649e42566271a5c83d889bae6646e"
     },
     "skill/codex-nicks/SKILL.md": {
       "mode": "100644",
@@ -266,5 +266,5 @@
     }
   },
   "schema": 1,
-  "version": "v0.3.1"
+  "version": "v0.3.2"
 }
