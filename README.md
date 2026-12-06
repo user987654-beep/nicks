@@ -64,6 +64,10 @@ The default Hybrid mode also permits free/local routes. Use `nicks config set mo
 
 ## v0.3.3: bounded development context and admission recovery
 
+Judicial routing checks the complete serialized request and reserves runner metadata
+before choosing inline delivery. Requests that do not fit use the existing immutable
+paged evidence protocol without raising execution limits or shortening originals.
+
 Architect, automatic rework and implementation requests retain large original requirements,
 verdicts and amendment history in immutable, SHA-256 indexed evidence. File-capable models get
 read-only mounts inside their execution sandboxes. Tool-less workers receive every original

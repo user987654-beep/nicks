@@ -67,6 +67,20 @@ def budget(text):
     return check_request(text, MAX_REQUEST)
 
 
+def fits_execution_budget(text):
+    """Use the leaf admission budget before choosing an inline transport.
+
+    Raw UTF-8 size alone misses JSON escaping and reserved runner metadata.
+    Oversized originals belong in the existing immutable paged transport.
+    """
+    from .request_context import check, RUNNER_RESERVE
+    try:
+        check(text, pending_metadata=RUNNER_RESERVE)
+    except ValueError:
+        return False
+    return True
+
+
 def index(manifest):
     # An index is metadata, never a substitute for the original documents.
     return json.dumps([{'id': d['id'], 'label': d['label'], 'bytes': d['size_bytes'],
@@ -155,7 +169,7 @@ def _request(manifest, root_hash, purpose, notes, page=None, content=None, *, re
             'independently, preserve dissent and explain unresolved issues. For investigation/challenge, provide an independent substantive assessment, not a ballot. For a vote task, response must contain ONLY '
             'the original artifact-bound JSON ballot requested by the task. No other member sees your private notes.')
     prompt = base + suffix
-    if len(prompt.encode('utf-8')) > MAX_REQUEST or len(prompt) > MAX_REQUEST:
+    if not fits_execution_budget(prompt):
         # A frozen final purpose can itself contain substantial original evidence
         # (Delta scope, verification logs and diff). It is already present verbatim
         # in the trusted contract. Drop only its redundant introductory copy, never
@@ -818,7 +832,7 @@ def _transport(prompt, job, member, stage, runner, provider, model, out, timeout
     inline_prompt = prompt + (('\n\nMANDATORY ORIGINAL SOURCE CONTEXT (classified and lossless):\n' + inline_text) if inline_text else '')
     scope = digest((stage + ':' + provider + ':' + str(model)).encode())[:16]
     store = job_dir(job['id']) / 'bounded-investigations' / member / scope
-    if (len(inline_prompt.encode('utf-8')) <= MAX_REQUEST and len(inline_prompt) <= MAX_REQUEST
+    if (fits_execution_budget(inline_prompt)
             and not has_archive and not (store / 'bundle' / 'manifest.json').exists()):
         return invoke_existing(runner, provider, model, inline_prompt, snap, out, timeout, bounded=True)
     entries = [{'label': 'Original ' + member + ' ' + stage + ' request (all original instructions and evidence)',
