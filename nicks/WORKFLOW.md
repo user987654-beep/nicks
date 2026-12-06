@@ -244,6 +244,14 @@ Before running a review:
       actual final submissions and substantive rejections are never retried by this page-response allowance.
     - `--retry-failed` remains the explicit recovery of failed *executions*, when authorized; it cannot fabricate
       acknowledgment or renew an exhausted automatic acknowledgment allowance.
+    - After explicit user authorization to recover a specific protocol failure, `nickquisition retry-page JOB
+      --failed-step <job-relative steps/NNNNNN directory> --reason "<authorization>"` records one additional
+      attempt for that exact failed page. Then resume with `nickquisition run JOB`. The grant is single-use,
+      reserved before inference, and repeating its authorization cannot renew it. Never authorize grants in
+      an automatic loop. Originals, the spent automatic allowance, deadlines and locked ballots stay intact.
+      Retries include bounded transport correction guidance; they do not carry the rejected response forward
+      as evidence. Final responses saved before a crash are verified and reused, never reinferred; uncertain
+      final invocations stop explicitly.
     - A new deliberation needs an explicit `open --new-round`; never start one because you dislike the result.
 
 `convene` and `verdict` exit with 0 for APPROVED, 2 for REJECTED or BLOCKED, and 3 for INCOMPLETE. A non-zero

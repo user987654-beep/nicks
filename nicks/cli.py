@@ -493,6 +493,10 @@ def cmd_nickquisition(args) -> int:
     if args.action in ('open', 'run', 'convene'):
         nq.require_council(db, job['id'], args.allow_incomplete_council)
     _restore_policy(args, settings, job["params"].get("execution_policy"))
+    if args.action == 'retry-page':
+        from .evidence_recovery import authorize_job_page
+        print(json.dumps(authorize_job_page(db, job, args.failed_step, args.reason), indent=2))
+        return EXIT_OK
     runners = {"evil": RoleRunner(db, settings, "evil"), "good": RoleRunner(db, settings, "good"),
                **_neutral_runners(settings)}
     log = lambda m: print(f"[nicks] nickquisition: {m}", file=sys.stderr, flush=True)
@@ -1264,7 +1268,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     nq = sub.add_parser("nickquisition", help="The Nickquisition: open a round, Good Nick's ballot, convene Evil and "
                                               "Neutral Nick, inspect, and the authoritative verdict")
-    nq.add_argument("action", choices=["run", "open", "scale", "submit", "convene", "show", "verdict"],
+    nq.add_argument("action", choices=["run", "open", "scale", "submit", "convene", "show", "verdict", "retry-page"],
                     help="open runs any missing Phase A work of Evil and Neutral Nick itself")
     nq.add_argument("job", nargs="?", help="job id or prefix (default: latest)")
     nq.add_argument("--test-cmd", help="open: objective test command, run on base and reviewed revision in a jail")
@@ -1276,6 +1280,8 @@ def build_parser() -> argparse.ArgumentParser:
                                      "recorded as self-declared on the ballot)")
     nq.add_argument("--file", help="submit: deliberation text file ('-' or omitted: stdin)")
     nq.add_argument("--retry-failed", action="store_true", help="convene: re-run member executions that failed")
+    nq.add_argument('--failed-step', help='retry-page: exact failed step directory relative to this job')
+    nq.add_argument('--reason', help='retry-page: explicit user authorization reason for one additional page attempt')
     nq.add_argument('--allow-incomplete-council', metavar='REASON',
                     help='explicit, recorded exception to required review/reconciliation ordering (never fabricates coverage)')
     nq.add_argument("--round", type=int, help="show/verdict: round number (default: latest)")

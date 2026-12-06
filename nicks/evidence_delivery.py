@@ -219,7 +219,7 @@ def execution_task(purpose, scope):
 
 
 def page_request(manifest, root_hash, purpose, notes, page, content, *, start=0,
-                 receipts=(), task_contract=''):
+                 receipts=(), task_contract='', correction=''):
     """Fit actual serialized bytes AND characters, including all growing overhead.
 
     Splits are delivery ranges, not new evidence identities. UTF-8 boundaries and
@@ -233,7 +233,8 @@ def page_request(manifest, root_hash, purpose, notes, page, content, *, start=0,
         span = None if start == 0 and end == len(raw) else [start, end]
         from .request_context import check, RUNNER_RESERVE
         return (check(_request(manifest, root_hash, purpose, notes, page, part, receipts=receipts,
-                               task_contract=task_contract, page_range=span), pending_metadata=RUNNER_RESERVE), span)
+                               task_contract=task_contract, page_range=span) + correction,
+                      pending_metadata=RUNNER_RESERVE), span)
     try:
         return render(len(remaining))
     except ValueError:
@@ -502,6 +503,23 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
             save(directory / 'pending-step.json', step)
             return directory, step, text
 
+        def recover_pending(directory, kind, page):
+            step = json.loads((directory / 'pending-step.json').read_text())
+            # Validate original bytes, scope and completed invocation before reuse.
+            chain = receipts + [(directory, step)]
+            validate_steps(bundle_dir, bundle_hash, scope, pinned['model'], pinned['provider'],
+                           [{'kind': s['kind'], 'page': s['page']} for _, s in receipts]
+                           + [{'kind': kind, 'page': page}],
+                           [{'directory': d, 'record': s} for d, s in chain], view=view)
+            result = directory / 'invocation.json'
+            if not result.exists():
+                raise DeliveryError('pending execution lacks a successful invocation; no duplicate inference')
+            invocation = json.loads(result.read_text())
+            if (not isinstance(invocation, dict) or invocation.get('ok') is not True
+                    or invocation.get('model') != pinned['model']):
+                raise DeliveryError('pending invocation is not successful or model-matching; no duplicate inference')
+            return directory, step, (directory / 'response.txt').read_bytes().decode('utf-8')
+
         def page_call(prompt, page, span):
             # Reuse a completed but not yet accepted execution after a crash.
             # A rejected page response shares the one durable acknowledgment
@@ -515,21 +533,7 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                                   for k in ('kind', 'page', 'sequence'))]
             directory = candidates[-1] if candidates else None
             if directory and (directory / 'pending-step.json').exists():
-                step = json.loads((directory / 'pending-step.json').read_text())
-                # Validate bytes and scope before trusting a recoverable result.
-                from .delivery_integrity import validate_steps
-                chain = receipts + [(directory, step)]
-                validate_steps(bundle_dir, bundle_hash, scope, pinned['model'], pinned['provider'],
-                               [{'kind': s['kind'], 'page': s['page']} for _, s in receipts] + [{'kind': 'page', 'page': page}],
-                               [{'directory': d, 'record': s} for d, s in chain], view=view)
-                result = directory / 'invocation.json'
-                if not result.exists():
-                    raise DeliveryError('pending page lacks a successful invocation; no duplicate inference')
-                invocation = json.loads(result.read_text())
-                if (not isinstance(invocation, dict) or invocation.get('ok') is not True
-                        or invocation.get('model') != pinned['model']):
-                    raise DeliveryError('pending page invocation is not successful or model-matching; no duplicate inference')
-                response = (directory / 'response.txt').read_bytes().decode('utf-8')
+                directory, step, response = recover_pending(directory, 'page', page)
             else:
                 if directory:
                     result = directory / 'invocation.json'
@@ -555,13 +559,40 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                 save(directory / 'protocol-failure.json', failure)
                 retry = store / 'ack-retry.json'
                 if retry.exists():
-                    raise DeliveryError('automatic acknowledgment retry allowance exhausted; original responses preserved')
+                    from .evidence_recovery import granted_retry
+                    retry = granted_retry(store, directory, step, scope)
                 if deadline is not None and time.monotonic() >= deadline:
                     raise DeliveryError('delivery time budget exhausted before acknowledgment retry')
+                correction = ('\n\nTRANSPORT CORRECTION: The prior page response was rejected. '
+                    'This invocation only acknowledges the supplied evidence page. Final-answer and ballot '
+                    'instructions in the task contract apply LATER, in the completion phase. '
+                    'Do not submit a ballot, conclusion, requests or complete object now. '
+                    'Return ONLY this JSON shape, copying both identifiers exactly: '
+                    + json.dumps({'ack': page, 'manifest': bundle_hash, 'notes': 'your notes about this page'})
+                    + f'. Notes must be a string of at most {MAX_NOTE} characters.\n')
+                retry_prompt, retry_span = page_request(active, bundle_hash, display_purpose, notes, page,
+                    read_page(source, active, page), start=span[0] if span else 0,
+                    receipts=receipts, task_contract=display_contract, correction=correction)
                 # Reserve BEFORE inference. A crash cannot renew this allowance.
                 save(retry, {'limit': MAX_ACK_RETRIES, 'used': 1, 'scope': scope,
-                             'failed_step': str(directory.relative_to(store)), **request})
-                directory, step, response = call(prompt, 'page', page, span)
+                             'failed_step': str(directory.relative_to(store)), **request,
+                             'retry_prompt_sha256': digest(retry_prompt.encode('utf-8'))})
+                directory, step, response = call(retry_prompt, 'page', page, retry_span)
+
+        def final_call():
+            candidates = []
+            for directory in sorted((store / 'steps').glob('*')):
+                if (directory / 'request.json').exists() and not (directory / 'receipt.json').exists():
+                    request = json.loads((directory / 'request.json').read_text())
+                    if request.get('kind') == 'final' and request.get('sequence') == len(receipts) + 1:
+                        candidates.append(directory)
+            if candidates:
+                directory = candidates[-1]
+                if not (directory / 'pending-step.json').exists():
+                    raise DeliveryError('interrupted final execution lacks a recoverable result; no duplicate inference')
+                return recover_pending(directory, 'final', None)
+            return call(_request(active, bundle_hash, display_purpose, notes, receipts=receipts,
+                                 task_contract=display_contract), 'final')
 
         def deliver_page(page):
             # A crash can leave a partly acknowledged original page. Resume at its
@@ -596,7 +627,7 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
             if pending and pending[0] == page:
                 pending.pop(0)
         while not final:
-            directory, step, response = call(_request(active, bundle_hash, display_purpose, notes, receipts=receipts, task_contract=display_contract), 'final')
+            directory, step, response = final_call()
             if 'complete' not in envelope_or_empty(response):
                 request = envelope(response, 'requests')
                 pages = request.get('requests')

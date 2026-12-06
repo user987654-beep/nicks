@@ -118,6 +118,25 @@ and failure remain archived; only a fresh valid acknowledgment can accept the pa
 does not replenish the allowance or repeat locked ballots. Evidence corruption and uncertain
 interrupted inference still stop without retry. This recovery applies to both host skills.
 
+Retries explicitly explain the acknowledgment format and defer final-answer instructions until
+the completion phase. The correction is included in request budgeting; original evidence is
+delivered in contiguous ranges when necessary. Saved final responses are verified and reused
+after a crash. Uncertain final invocations stop without repeating a substantive decision.
+
+If the automatic page retry is exhausted, explicit user authorization can grant one further
+attempt for a named failed page in the current judicial round:
+
+```sh
+nicks nickquisition retry-page JOB --failed-step nickquisition/round-1/final-delivery/neutral/SCOPE/steps/000008 --reason "User authorized recovery of this failed page"
+nicks nickquisition run JOB
+```
+
+Use the actual job-relative failed-step path. The command records authorization without running
+inference. It rejects accepted steps, another job/round/member, corrupt output and locked ballots.
+The normal delivery path revalidates the full evidence chain and consumes the grant before
+inference. Repeating the same authorization never resets it; a further failure requires another
+explicit user decision. The original automatic allowance and all prior outputs remain unchanged.
+
 Run the offline recovery regressions with `python3 -m unittest discover -s tests -v`.
 
 After this release is published, upgrade the checkout used by the installer:
