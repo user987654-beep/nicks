@@ -1,5 +1,6 @@
 """Offline authorization, clock, identity and immutable-round recovery tests."""
 import copy
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -19,6 +20,7 @@ class BallotRecoveryTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         folder = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.root = Path(folder)
         self.db = DB(Path(folder) / 'state.sqlite')
         self.addCleanup(self.db.close)
         self.job = {'id': 'job', 'params': {'judicial_protocol': {'bound': True},
@@ -39,13 +41,17 @@ class BallotRecoveryTests(unittest.TestCase):
         self.stack.enter_context(patch.object(nq, '_round', side_effect=lambda db, job, number: self.rounds[number]))
         self.stack.enter_context(patch.object(nq, 'current_round', side_effect=lambda *a: self.rounds[self.current]))
         self.open_calls = []
+        self.stack.enter_context(patch.object(nq, 'build_evidence', return_value='new evidence'))
 
         def opened(db, job, **kwargs):
             self.open_calls.append(kwargs)
             if self.current == 1:
                 self.current = 2
+                evidence = self.root / 'round-2-evidence.md'
+                evidence.write_text('new evidence')
                 self.rounds[2] = dict(self.rounds[1], round=2, opened_at=self.clock.return_value,
-                                      evidence_sha256='new-evidence')
+                                      evidence_path=str(evidence),
+                                      evidence_sha256=hashlib.sha256(b'new evidence').hexdigest())
             return self.rounds[2]
 
         self.real_open = nq.open_round
@@ -78,6 +84,10 @@ class BallotRecoveryTests(unittest.TestCase):
     def test_authorization_rows_cannot_be_updated_or_deleted(self):
         self.authorize()
         for sql in ('UPDATE nq_ballot_recoveries SET record=record', 'DELETE FROM nq_ballot_recoveries'):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute(sql)
+        for sql in ('UPDATE nq_ballot_recovery_targets SET record_sha256=record_sha256',
+                    'DELETE FROM nq_ballot_recovery_targets'):
             with self.assertRaises(sqlite3.IntegrityError):
                 self.db.execute(sql)
 
@@ -157,6 +167,14 @@ class BallotRecoveryTests(unittest.TestCase):
         self.assertEqual(self.authorize()['deadline'], 1100)
         self.assertEqual(len(self.open_calls), 1)
 
+    def test_interrupted_target_binding_refuses_dispatch_until_authorization_resumes(self):
+        with patch.object(recovery, 'bind_target', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.authorize()
+        with self.assertRaisesRegex(ValueError, 'not bound'):
+            recovery.runtime(self.db, self.job, self.rounds[2], object(), 100)
+        self.assertEqual(self.authorize()['deadline'], 1100)
+        self.assertEqual(len(self.open_calls), 1)
+
     def test_unscoped_or_unorchestrated_jobs_cannot_gain_recovery_budget(self):
         for field in ('rework', 'judicial_protocol'):
             value = self.job['params'].pop(field)
@@ -174,6 +192,47 @@ class BallotRecoveryTests(unittest.TestCase):
         self.rounds[2]['gates'] = json.dumps({'command': 'different'})
         with self.assertRaises(ValueError):
             recovery.load(self.db, self.job, self.rounds[2])
+
+    def test_target_bytes_and_even_rehashed_target_changes_are_rejected(self):
+        self.authorize()
+        Path(self.rounds[2]['evidence_path']).write_text('altered scope')
+        with self.assertRaises(ValueError):
+            recovery.load(self.db, self.job, self.rounds[2])
+        self.rounds[2]['evidence_sha256'] = hashlib.sha256(b'altered scope').hexdigest()
+        with self.assertRaises(ValueError):
+            recovery.load(self.db, self.job, self.rounds[2])
+        with self.assertRaises(ValueError):
+            self.authorize()
+
+    def test_member_session_carries_recovery_clock_into_peer_final_response(self):
+        from nicks import judicial_evidence, judicial_protocol
+        self.authorize()
+        self.clock.return_value = 1050
+        settings = types.SimpleNamespace(rework_context={'path': 'expired-plan'}, mode='restricted')
+        runner = types.SimpleNamespace(s=settings, provider='openai', model='pinned', pinned=True)
+        captured = []
+
+        class StopBeforeInference(Exception):
+            pass
+
+        def capture(db, job, rnd, member, actual, provider, model, timeout, purpose):
+            captured.append((job, actual, timeout, purpose))
+            raise StopBeforeInference
+
+        with patch.object(nq, 'ballots', side_effect=lambda db, job, number: self.ballots if number == 1 else {}), \
+             patch.object(nq, '_member_runner', return_value=(runner, 'role', 'pinned')), \
+             patch.object(nq, '_blind_reviewer_model', return_value='pinned'), \
+             patch.object(judicial_protocol, 'packet', return_value=({'sha256': 'shared'}, {})), \
+             patch.object(judicial_protocol, 'final_purpose', return_value='Original final contract'), \
+             patch.object(judicial_evidence, 'final_response', side_effect=capture), \
+             self.assertRaises(StopBeforeInference):
+            nq._member_session(self.db, self.job, self.rounds[2], 'good', {}, 1000, lambda text: None, phase='vote')
+        job, current, seconds, purpose = captured[0]
+        self.assertEqual(job['_ballot_recovery_deadline'], 1100)
+        self.assertIsNone(current.s.rework_context)
+        self.assertEqual(seconds, 50)
+        self.assertIn('EXPLICIT BALLOT FORMAT RECOVERY', purpose)
+        self.assertEqual(runner.s.rework_context, {'path': 'expired-plan'})
 
     def test_old_purpose_bytes_unchanged_new_guidance_has_no_previous_vote(self):
         with patch('nicks.judicial_protocol.final_purpose', return_value='frozen original purpose'):

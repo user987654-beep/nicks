@@ -7,6 +7,7 @@ from copy import copy
 import hashlib
 import json
 import time
+from pathlib import Path
 
 
 def encoded(value):
@@ -59,7 +60,36 @@ def load(db, job, rnd):
             or rnd['opened_at'] < value['authorized_at']
             or json.loads(rnd['gates']).get('command') != value['parent']['test_cmd']):
         raise ValueError('ballot recovery authorization or original round changed')
+    if not db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='nq_ballot_recovery_targets'"):
+        raise ValueError('ballot recovery target evidence is not bound')
+    target = db.one('SELECT * FROM nq_ballot_recovery_targets WHERE job_id=? AND round=?',
+                    (job['id'], rnd['round']))
+    if (target is None or target['record_sha256'] != digest(target_identity(rnd))
+            or hashlib.sha256(Path(rnd['evidence_path']).read_bytes()).hexdigest() != rnd['evidence_sha256']):
+        raise ValueError('ballot recovery target evidence changed or is not bound')
     return value
+
+
+def target_identity(rnd):
+    return {k: rnd[k] for k in ('job_id', 'round', 'artifact', 'evidence_path',
+                                'evidence_sha256', 'gates', 'opened_at')}
+
+
+def bind_target(db, job, rnd):
+    from . import nickquisition as nq
+    original = nq.build_evidence(db, job, rnd['artifact'], json.loads(rnd['gates']), rnd['round']).encode('utf-8')
+    if (hashlib.sha256(original).hexdigest() != rnd['evidence_sha256']
+            or Path(rnd['evidence_path']).read_bytes() != original):
+        raise ValueError('target differs from native evidence construction')
+    db.execute('CREATE TABLE IF NOT EXISTS nq_ballot_recovery_targets '
+               '(job_id TEXT NOT NULL, round INTEGER NOT NULL, record_sha256 TEXT NOT NULL, '
+               'PRIMARY KEY(job_id,round))')
+    for action in ('UPDATE', 'DELETE'):
+        db.execute(f"CREATE TRIGGER IF NOT EXISTS nq_ballot_recovery_targets_no_{action.lower()} "
+                   f"BEFORE {action} ON nq_ballot_recovery_targets BEGIN "
+                   "SELECT RAISE(ABORT,'ballot recovery targets are immutable'); END")
+    db.execute('INSERT OR IGNORE INTO nq_ballot_recovery_targets VALUES (?,?,?)',
+               (job['id'], rnd['round'], digest(target_identity(rnd))))
 
 
 def authorize(db, job, source, reason, seconds):
@@ -102,6 +132,7 @@ def authorize(db, job, source, reason, seconds):
             raise ValueError('ballot recovery deadline exhausted; authorization retained')
         current = nq.open_round(db, job['id'], new_round=True, test_cmd=parent['test_cmd'],
                                 expected_parent_round=source)
+    bind_target(db, job, current)
     load(db, job, current)
     return {'job_id': job['id'], 'round': target, 'source_round': source,
             'deadline': value['deadline'], 'authorization_sha256': saved['record_sha256'],
