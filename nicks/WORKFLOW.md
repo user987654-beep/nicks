@@ -46,11 +46,15 @@ delivery and integrity, not command execution or correctness. Optional component
 the judge's attributed statements; missing annotations are not inferred and legacy R-/D- identities stay intact.
 
 For automated planning use `nicks dev plan --architect --repo <repo> --request "..."`.
+Initial feature intake checks requirements before Architect dispatch. Clear requests proceed immediately;
+consequential ambiguities pause for user answers and confirmation. See [requirements intake](../docs/REQUIREMENTS_INTAKE.md).
 It uses these same instructions and the existing validator. Alternatively, the host can inspect the repository
 and write a manifest with `--file`, then perform decomposition and revisions through `amend` and `revise`.
 A Codex host can take the Architect role throughout, including debate, without Claude, and a Claude host without Codex.
 
-For a single unattended native invocation, use `nicks dev deliver --repo <repo> --request-file <requirements>
+For a single unattended native invocation, first complete intake or supply `--approved-spec <spec.json>`
+(already approved by the user), or explicitly opt out with `--skip-clarification`. Then use
+`nicks dev deliver --repo <repo> --request-file <requirements>
 --subscriptions codex-only|claude-only|both --mode restricted --max-seconds 7200`. This launches the installed
 skill in one fresh eligible strong Architect host session, Codex CLI or Claude Code (`NICKS_HOST` chooses when
 both are authorized; the only authorized one otherwise), using the existing private-home/private-tmp sandbox and
@@ -284,7 +288,26 @@ never replaced by another model: its slot stays unfilled, The Nickquisition refu
 `nicks resume <job>` retries the same model. Explicitly configured worker chains and compositions keep their own
 behaviour (e.g. `dev_workers: ["luna", "haiku", "free"]` restores free-worker failover).
 
-**1. Understand.** Read the repository with Read, Grep, Glob and `git log`: its layout, the modules the feature
+**1. Requirements intake (initial feature only, before becoming Architect).** Preserve the exact request in
+a file. Read available project documentation, domain terminology and relevant code before asking questions.
+Run `nicks dev intake --repo <repo> --request-file <original>` and inspect its JSON result. You may instead
+perform the same review in the host and pass `--assessment-file <assessment.json>` using the documented
+[assessment schema](../docs/REQUIREMENTS_INTAKE.md). This records assessment, not approval.
+If `questions`, relay only the unanswered consequential product questions to the user; label recommendations
+as suggestions. Record actual answers with `--answers-file <answers.json>` and repeat intake. Never fill in
+suggestions yourself. Ask later rounds only for new dependencies of answers. Implementation details belong
+to Architect. If `confirmation`, show the complete candidate at `spec_file`, emphasizing interpretations,
+decisions, examples and assumptions, and wait for user confirmation before `--accept-spec <spec_id>`.
+For corrections, incorporate the user's feedback into an updated specification and obtain approval before
+using `--approved-spec`; preserve `original_request` exactly. Never self-approve a generated specification.
+Only use `--skip-clarification` when the user explicitly opts out; never use it to clear a blocker yourself.
+An `accepted` intake is reusable for the same repository/base/request; do not restart it. A clear request
+needs no interview. Keep large requests and attachment contents intact in request files / the existing bounded
+evidence transport; do not summarize away requirements. Headless runs must stop on unresolved questions.
+An already accepted delivery specification is supplied to the host; register it with the original request
+and `--approved-spec` as instructed. Do not do intake for amendments, Shorty tasks, rework, or resumes.
+
+**1b. Understand implementation context.** Read the repository with Read, Grep, Glob and `git log`: its layout, the modules the feature
 touches, existing patterns and naming, how tests are written and run (find the exact offline command), and any
 constraints.
 

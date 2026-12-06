@@ -9,7 +9,9 @@ Read [the shared workflow](WORKFLOW.md) before operating the Council.
 Use `NICKS_HOST=codex`; choose the subscription profile independently. For a Codex-only run set
 `NICKS_SUBSCRIPTION_PROFILE=codex-only`. Invoke the checkout's `bin/nicks` if `nicks` is not installed.
 
-Act as Architect Nick using the shared manifest, revision, decomposition and debate instructions.
+For a new feature, complete the shared requirements intake before acting as Architect Nick. Reuse an accepted
+specification on continuation; never repeat intake for tasks, rework or judicial retries. Then act as
+Architect Nick using the shared manifest, revision, decomposition and debate instructions.
 Use `nicks nickquisition run <job>` for independent subscription judges. Read the Python verdict and
 report the actual models, missing ballots and diversity limitations. Resume development with `dev execute`,
 reviews with `resume`, and judging with `nickquisition run`. Use `dev status`, `status`, `packet`, and

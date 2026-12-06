@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import signal
 import subprocess
@@ -801,6 +802,15 @@ def cmd_dev(args) -> int:
     from . import dev
     db = open_db()
     settings = _settings(args)
+    if args.action == 'intake':
+        from . import intake
+        request = intake.read_text(args.request_file) if args.request_file else (args.request or '')
+        result = intake.review(db, settings, args.repo, request, args.base or 'HEAD',
+                               answers=json.loads(intake.read_text(args.answers_file)) if args.answers_file else None,
+                               assessment=json.loads(intake.read_text(args.assessment_file)) if args.assessment_file else None,
+                               accept=args.accept_spec, approved_spec=args.approved_spec, skip=args.skip_clarification)
+        print(json.dumps(intake.summary(result), indent=2, ensure_ascii=False))
+        return EXIT_OK if result['status'] == 'accepted' else EXIT_CONTINUE
     if args.action == 'recover-admission':
         from .admission import recover
         if not args.plan:
@@ -817,24 +827,37 @@ def cmd_dev(args) -> int:
         return EXIT_OK if result['complete_workflow'] else EXIT_INSUFFICIENT
     if args.action == 'deliver':
         from .architect import deliver
-        request = Path(args.request_file).read_text(encoding='utf-8') if args.request_file else (args.request or '')
-        result = deliver(db, settings, args.repo, request, args.max_seconds)
+        from .intake import read_text
+        request = read_text(args.request_file) if args.request_file else (args.request or '')
+        result = deliver(db, settings, args.repo, request, args.max_seconds,
+                         approved_spec=args.approved_spec, skip=args.skip_clarification,
+                         interactive=sys.stdin.isatty())
         print(json.dumps(result, indent=2))
         return EXIT_OK if result['complete_workflow'] else EXIT_INSUFFICIENT
     if args.action == "plan":
-        request = Path(args.request_file).read_text(encoding="utf-8") if args.request_file else (args.request or "")
+        from . import intake
+        request = intake.read_text(args.request_file) if args.request_file else (args.request or "")
         if not request.strip():
             raise ValueError("give the user's feature request verbatim with --request or --request-file")
         if bool(args.file) == bool(args.architect):
             raise ValueError("give --file <manifest.json> or --architect to generate the same manifest")
         planning = None
+        from .rework import context
+        feature_spec = None
+        if not context(settings):
+            approved = args.approved_spec or (os.environ.get('NICKS_APPROVED_SPEC')
+                                              if os.environ.get('NICKS_DELIVERY_HOST') == '1' else None)
+            feature_spec = intake.ensure(db, settings, args.repo, request, args.base or 'HEAD',
+                                         approved_spec=approved, skip=args.skip_clarification,
+                                         interactive=sys.stdin.isatty())
         if args.architect:
             from .architect import generate
-            manifest, planning = generate(db, settings, args.repo, request, args.base or "HEAD")
+            manifest, planning = generate(db, settings, args.repo, request, args.base or "HEAD",
+                                          feature_spec=feature_spec)
         else:
             manifest = json.loads(Path(args.file).read_text(encoding="utf-8"))
         plan = dev.create_plan(db, settings, args.repo, request, manifest, base=args.base or "HEAD",
-                               debate=bool(args.debate))
+                               debate=bool(args.debate), feature_spec=feature_spec)
         if planning:
             db.set_dev_plan(plan["id"], detail=dict(plan.get("detail") or {}, architect=planning))
         for w in plan["warnings"]:
@@ -1315,7 +1338,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "jailed worktree -> engine verification -> Nickquisition review")
     dv.add_argument("action", choices=["plan", "execute", "status", "amend", "integrate", "conclude", "run", "show",
                                        "review", "preflight", "critique", "revise", "testdesign", "testfreeze",
-                                       "debate", "compete", "deliver", "rework", "recover-admission"],
+                                       "debate", "compete", "deliver", "rework", "recover-admission", "intake"],
                     help="plan: register Architect Nick's manifest; execute: run ready tasks in dependency order (resumable); "
                          "status: plan/task table; amend: Architect Nick's decomposition; integrate: integration verification "
                          "+ final Council review; conclude: record the Nickquisition verdict; run/show/review: single task; "
@@ -1330,6 +1353,11 @@ def build_parser() -> argparse.ArgumentParser:
     dv.add_argument("--architect", action="store_true", help="generate a manifest with an eligible Architect Nick")
     dv.add_argument("--request", help="plan: the user's feature request, verbatim")
     dv.add_argument("--request-file", help="plan: file holding the request")
+    dv.add_argument('--approved-spec', help='intake/plan/deliver: JSON specification already explicitly approved by the user')
+    dv.add_argument('--skip-clarification', action='store_true', help='intake/plan/deliver: explicitly opt out of requirements clarification')
+    dv.add_argument('--assessment-file', help='intake: host requirements assessment JSON (not approval)')
+    dv.add_argument('--answers-file', help='intake: JSON object mapping question IDs to actual user answers')
+    dv.add_argument('--accept-spec', help='intake: confirm the displayed pending specification SHA256')
     dv.add_argument("--file", help="plan: manifest JSON; amend: replacement tasks JSON ({\"tasks\": [...]})")
     dv.add_argument("--replace", help="amend: the task to decompose")
     dv.add_argument("--keep", action="store_true", help="revise: keep the plan unchanged after the critique")

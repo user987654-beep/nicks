@@ -10,6 +10,8 @@ allowed-tools: Bash(nicks:*), Bash(git diff:*), Bash(git log:*), Bash(git show:*
 Read [WORKFLOW.md](WORKFLOW.md) and follow its shared review, arbitration, planning, development,
 resume and debate procedures. Arguments: `$ARGUMENTS`.
 Claude Code is the host; the configured subscription profile determines eligible agents.
+For a new feature, complete the shared requirements intake before acting as Architect Nick. Reuse its accepted
+specification on continuation; never repeat intake for tasks, rework or judicial retries.
 
 Subscription authorization is separate from provider availability. Policy changes apply to new jobs;
 resume restores the saved policy. Haiku development proposals are tool-less, credential-safe JSON validated

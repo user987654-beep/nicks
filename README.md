@@ -1,6 +1,6 @@
-# Council of Nicks
+# Council of Nicks — Certified token-burner™
 
-*Many Nicks. One codebase. No single Nick gets the final word.*
+*We took the simplest part of software development — asking an AI to write code — and added bureaucracy, politics, three judges, and a frightening token bill.*
 
 Council of Nicks builds and reviews software with independent AI agents, automated verification, and a three-judge verdict.
 
@@ -20,7 +20,7 @@ Run every workflow—guided, unattended delivery, rework, and competing implemen
 
 ![Council of Nicks workflow: plan and debate, build, blind reviews, reconcile and fix, then the Nickquisition approves or rejects the result.](docs/images/council-of-nicks-flowchart.png)
 
-1. **Plan.** Architect Nick splits a feature into bounded, testable stories. Evil Nick challenges the plan in a BET / CALL / FOLD debate.
+1. **Clarify and plan.** Initial requirements intake checks consequential ambiguities, saves user answers and confirms material interpretations. Clear requests proceed immediately. Architect Nick receives the accepted specification and original request, then splits the feature into bounded, testable stories. Evil Nick challenges the plan in a BET / CALL / FOLD debate.
 2. **Build.** A worker implements each task in an isolated worktree. Scope checks and tests gate integration.
 3. **Review.** Three independent blind reviews inspect the integrated change by default. Findings are reconciled and fixes verified.
 4. **Judge.** Good Nick, Evil Nick, and Neutral Nick investigate, deliberate, and vote. All three valid ballots are required; two out of three decide. Confirmed new test regressions can still block approval.
@@ -62,111 +62,6 @@ nicks config show
 
 The default Hybrid mode also permits free/local routes. Use `nicks config set mode hybrid` to enable it.
 
-## v0.3.3: bounded development context and admission recovery
-
-Judicial routing checks the complete serialized request and reserves runner metadata
-before choosing inline delivery. Requests that do not fit use the existing immutable
-paged evidence protocol without raising execution limits or shortening originals.
-
-Released INCOMPLETE Delta rounds with terminal malformed scope ballots have an explicit
-user-authorized recovery command: `nicks nickquisition retry-ballots JOB --round SOURCE_ROUND
---reason "user authorization" --max-seconds 3600`, followed by `nickquisition run JOB`.
-It preserves every original ballot and opens one new round for three fresh judgments,
-with a separately recorded deadline and exact schema guidance. Repeating the command
-does not renew the budget; substantive rejection, missing execution and integrity failure
-remain ineligible.
-
-Architect, automatic rework and implementation requests retain large original requirements,
-verdicts and amendment history in immutable, SHA-256 indexed evidence. File-capable models get
-read-only mounts inside their execution sandboxes. Tool-less workers receive every original
-page through the orchestrator and can retrieve their archived private notes. Private holdout
-files are not added to worker evidence. Small requests remain inline.
-
-Admission measures the complete prompt and serialized runner metadata, including Unicode and
-JSON escaping. The 600,000-byte/character limit reserves 60,000 for downstream framing. An
-index or accumulated notes cannot silently replace or truncate the original obligations.
-
-A local rejection before model dispatch is recorded as `admission-failed`, with no implementation
-charge. Confirmed and uncertain dispatches remain charged; an executed worker that makes no
-changes still consumes its attempt. Automatic correction reservations resume in place, keeping
-their original limits and deadline.
-
-Inspect historical 0.3.2 size-gate failures in the original journal without running models:
-
-```sh
-NICKS_HOME=/original/engine_state nicks dev recover-admission PLAN
-```
-
-The command reports `recoverable` only with positive local rejection evidence and a matching
-oversized archived prompt, or a new durable admission record. Missing or contradictory evidence
-leaves the attempt charged. After inspecting the report, add `--apply` to append the correction.
-Original attempts, errors, timestamps and events remain intact. Repeating the operation is safe.
-It restores only wrongly consumed implementation eligibility; it does not reset model retries,
-deadlines or correction limits. To verify a backup first, point `NICKS_HOME` at a disposable SQLite
-backup and pass `--evidence-root /copied/plan-directory`.
-
-### Existing judicial recovery
-
-Large review briefs and historical diffs are delivered as immutable, hash-checked evidence.
-Every request includes instructions, indexes, metadata and private notes in its 600,000-byte
-and 600,000-character budget. Pages shrink to the available space without changing original
-page identities. If mandatory notes or metadata cannot fit, delivery stops explicitly.
-
-Resume an interrupted judicial job in its original state, including a failure during Good
-Nick's initial investigation before any round exists:
-
-```sh
-NICKS_HOME=/original/engine_state nicks nickquisition run JOB
-```
-
-Accepted receipts, archived attempts, reviewer identity and acknowledgment retry allowances
-are retained. No replacement candidate or development rerun is needed. `nickquisition scale`
-is only for eligible historical rounds that already exist. Automatic rework behavior is unchanged.
-
-A malformed page acknowledgment (including a premature ballot instead of an acknowledgment)
-uses the same single retry as an incorrect page or manifest identifier. On resume, an archived
-malformed pending response can use that allowance if it is still unspent. The original response
-and failure remain archived; only a fresh valid acknowledgment can accept the page. Restarting
-does not replenish the allowance or repeat locked ballots. Evidence corruption and uncertain
-interrupted inference still stop without retry. This recovery applies to both host skills.
-
-Retries explicitly explain the acknowledgment format and defer final-answer instructions until
-the completion phase. The correction is included in request budgeting; original evidence is
-delivered in contiguous ranges when necessary. Saved final responses are verified and reused
-after a crash. Uncertain final invocations stop without repeating a substantive decision.
-
-If the automatic page retry is exhausted, explicit user authorization can grant one further
-attempt for a named failed page in the current judicial round:
-
-```sh
-nicks nickquisition retry-page JOB --failed-step nickquisition/round-1/final-delivery/neutral/SCOPE/steps/000008 --reason "User authorized recovery of this failed page"
-nicks nickquisition run JOB
-```
-
-Use the actual job-relative failed-step path. The command records authorization without running
-inference. It rejects accepted steps, another job/round/member, corrupt output and locked ballots.
-The normal delivery path revalidates the full evidence chain and consumes the grant before
-inference. Repeating the same authorization never resets it; a further failure requires another
-explicit user decision. The original automatic allowance and all prior outputs remain unchanged.
-Failed explicit invocations remain spent even when the automatic retry was used on an earlier
-page. Governing development/rework deadlines are still enforced by the existing caller; ordinary
-standalone recovery keeps its existing per-invocation timeout rather than creating a new global
-deadline contract.
-
-Run the offline recovery regressions with `python3 -m unittest discover -s tests -v`.
-
-After this release is published, upgrade the checkout used by the installer:
-
-```sh
-git fetch origin --tags
-git switch --detach v0.3.3
-./install.sh
-nicks --version
-```
-
-Keep the original `NICKS_HOME` and evidence archives. Pip installations can reinstall from the
-updated checkout with `python3 -m pip install --upgrade .`.
-
 ## Use it
 
 In Claude Code, start with `/nicks dev "Describe the feature"`. In Codex CLI, use the installed `nicks` skill. The underlying CLI is the same:
@@ -177,6 +72,8 @@ nicks dev deliver --repo . --request "Describe the feature" --max-seconds 3600
 ```
 
 Delivery launches one headless host session as Architect Nick: Claude Code (Opus or Sonnet) or Codex CLI. If only one subscription is authorized, that one hosts. With both, `NICKS_HOST=claude` or `NICKS_HOST=codex` chooses, and Codex is the default. The Claude Code skill sets `NICKS_HOST=claude`. A Claude host gets only file and shell tools inside the same jail and drives the same `nicks` commands.
+
+Before a new feature reaches Architect, [requirements intake](docs/REQUIREMENTS_INTAKE.md) checks its intended behavior against project context. Unattended callers can supply `--approved-spec spec.json` or explicitly opt out with `--skip-clarification`; unanswered questions never become invented defaults. Accepted intake is reused, and execution/rework/judicial resumes do not repeat it.
 
 Delivery returns an `engine_state` path and plan/job IDs. Use that state to inspect the result or explicitly authorize rework of a concluded rejection:
 

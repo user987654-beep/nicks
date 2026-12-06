@@ -12,7 +12,11 @@ from .plancritic import _snapshot
 from .policy import RoleRunner, snapshot as policy_snapshot
 
 
-def generate(db, settings, repo, request, base="HEAD"):
+def generate(db, settings, repo, request, base="HEAD", *, feature_spec=None, **intake_options):
+    from . import intake
+    from .rework import context
+    if not context(settings):
+        feature_spec = feature_spec or intake.ensure(db, settings, repo, request, base, **intake_options)
     root = dev._repo_root(repo)
     sha = dev._resolve(root, base)
     out = state_dir() / "planning" / secrets.token_hex(8)
@@ -23,10 +27,15 @@ def generate(db, settings, repo, request, base="HEAD"):
     prompt = ("You are Architect Nick. Inspect the repository in your working directory. Generate a bounded plan "
               "for the request below using the shared planning instructions. Do not implement code or run nicks. "
               "Return ONLY the manifest JSON object, without Markdown or commentary. Verification runs offline "
-              "in an export without .git.\n\n" + workflow + "\n\nUSER REQUEST:\n" + request)
+              "in an export without .git. Requirements intake is already complete; do not repeat it.\n\n"
+              + workflow + "\n\nUSER REQUEST:\n" + request)
+    if feature_spec:
+        prompt += intake.prompt_section(feature_spec, request)
     runner = RoleRunner(db, settings, "architect")
     attempts = []
     evidence = dict(attempts=attempts, execution_policy=policy_snapshot(settings), base_sha=sha)
+    if feature_spec:
+        evidence['intake'] = intake.summary(feature_spec)
     (out / "record.json").write_text(json.dumps(evidence, indent=2))
     for n in (1, 2):
         dest = out / f"attempt-{n}"
@@ -47,7 +56,6 @@ def generate(db, settings, repo, request, base="HEAD"):
         except (ValueError, TypeError) as exc:
             errors = [str(exc)]
         if not errors:
-            evidence = dict(attempts=attempts, execution_policy=policy_snapshot(settings), base_sha=sha)
             (out / "record.json").write_text(json.dumps(evidence, indent=2))
             return manifest, dict(evidence, record=str(out / "record.json"))
         prompt += "\nYour previous manifest:\n" + text + "\nPython validation errors; correct them:\n" + "\n".join(errors)
@@ -77,7 +85,7 @@ def delivery_location(repo, request, experiment_note=None):
     return root, identity, durable_state() / 'hosts' / key
 
 
-def deliver(db, settings, repo, request, max_seconds=None, experiment_note=None):
+def deliver(db, settings, repo, request, max_seconds=None, experiment_note=None, **intake_options):
     """Reserve one durable host per repository/baseline/request; never replay it implicitly.
 
     `experiment_note` is for benchmark configurations only (bench/v2): an explicit, recorded workflow instruction
@@ -112,7 +120,11 @@ def deliver(db, settings, repo, request, max_seconds=None, experiment_note=None)
             raise dev.PlanError(f'delivery already started; no duplicate host inference. Original attempts: {out}. '
                                 f'Inspect/resume existing dev, review and judicial jobs with NICKS_HOME={out / "engine"}; '
                                 'an interrupted model call is not a completed decision')
-        extra = {'experiment_note': experiment_note} if experiment_note else {}   # production call unchanged
+        extra = {'experiment_note': experiment_note} if experiment_note else {}
+        from .rework import context
+        if not context(settings):
+            from .intake import ensure
+            extra['feature_spec'] = ensure(db, settings, root, request, **intake_options)
         return _deliver(db, settings, root, request, max_seconds, out, identity, **extra)
 
 
@@ -264,7 +276,7 @@ def experiment_text(note: str | None) -> str:
             'above, it overrides them): ' + note.strip() + ' ')
 
 
-def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment_note=None):
+def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment_note=None, feature_spec=None):
     """Launch the existing host skill once; the host uses ordinary engine commands.
 
     This is a native CLI entry point, not a second workflow/state machine. Workers,
@@ -322,6 +334,11 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
     env.update(login_env)
     env.update(NICKS_HOME=str(journal), NICKS_HOST=host, NICKS_DELIVERY_HOST='1', PWD=str(work),
                XDG_RUNTIME_DIR='/tmp/nicks-host-runtime', PYTHONDONTWRITEBYTECODE='1')
+    if feature_spec:
+        from .intake import specification
+        (out / 'feature-spec.json').write_bytes(specification(feature_spec, request).encode('utf-8'))
+        save(out / 'intake.json', feature_spec)
+        env['NICKS_APPROVED_SPEC'] = str(out / 'feature-spec.json')
     if host == 'claude':
         # Council commands are bounded for a 10-minute shell call (dev_execute_seconds); Claude Code's
         # default Bash timeout is 2 minutes. No self-update inside the jail.
@@ -357,6 +374,12 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
               + 'Return the actual final plan/job/commit/verdict and any blockers.\n\n'
               + (skill / 'SKILL.md').read_text() + '\n\n' + (skill / 'WORKFLOW.md').read_text()
               + '\n\nORIGINAL USER REQUEST:\n' + request)
+    if feature_spec:
+        from .intake import prompt_section
+        prompt += (prompt_section(feature_spec, request)
+                   + '\nRequirements intake is complete. Do not interview or reinterpret it. '
+                   + f'When registering the plan use --request-file {out / "request.md"} '
+                   + f'--approved-spec {out / "feature-spec.json"}.\n')
     from .request_context import prepare, admit
     prompt, context_root = prepare(prompt, out)
     (out / 'prompt.txt').write_text(prompt)

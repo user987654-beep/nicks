@@ -234,6 +234,10 @@ def render_plan(plan: dict, tasks: list[dict]) -> str:
     out = [f"# Development plan `{plan['id']}`", "",
            f"- Repository: `{plan['repo']}` at base `{plan['base_sha'][:12]}`",
            f"- Request (verbatim): {plan['request']}", "", "## Feature", "", m.get("feature", "")]
+    intake = (plan.get('detail') or {}).get('intake')
+    if intake:
+        out += ['', f"Accepted specification: `{intake['spec_id']}` ({intake['approval']}); "
+                f"[feature-spec.json]({intake['spec_file']})"]
     if m.get("architecture"):
         out += ["", "## Architecture notes (Architect Nick)", "", m["architecture"]]
     if m.get("constraints"):
@@ -289,11 +293,11 @@ def write_plan_md(db, plan_id: str) -> Path:
 
 
 def create_plan(db, settings, repo: str, request: str, manifest: dict, base: str = "HEAD",
-                debate: bool = False, directory: Path | None = None) -> dict:
+                debate: bool = False, directory: Path | None = None, feature_spec: dict | None = None) -> dict:
     from .rework import context
     value = context(settings)
     if not value:
-        return _create_plan(db, settings, repo, request, manifest, base, debate, directory)
+        return _create_plan(db, settings, repo, request, manifest, base, debate, directory, feature_spec)
     from .config import state_dir
     reservation = state_dir() / 'rework-plans' / value['id']
     reservation.mkdir(parents=True, exist_ok=True)
@@ -304,7 +308,7 @@ def create_plan(db, settings, repo: str, request: str, manifest: dict, base: str
         return _create_plan(db, settings, repo, request, manifest, base, debate, directory)
 
 
-def _create_plan(db, settings, repo, request, manifest, base, debate, directory):
+def _create_plan(db, settings, repo, request, manifest, base, debate, directory, feature_spec=None):
     root = _repo_root(repo)
     base_sha = _resolve(root, base)
     from .rework import validate_plan
@@ -312,16 +316,24 @@ def _create_plan(db, settings, repo, request, manifest, base, debate, directory)
     errs = validate_manifest(manifest, root, base_sha, settings)
     if errs:
         raise PlanError("invalid plan manifest:\n- " + "\n- ".join(errs))
+    if feature_spec:
+        from .intake import specification
+        accepted_spec = specification(feature_spec, request)
     plan_id = time.strftime("p%Y%m%d-%H%M%S-") + secrets.token_hex(2)
     d = (directory or dev_dir()) / plan_id
     d.mkdir(parents=True)
     text = json.dumps(manifest, indent=2, ensure_ascii=False)
     (d / "manifest.json").write_text(text, encoding="utf-8")
     (d / "request.txt").write_text(request, encoding="utf-8")
+    if feature_spec:
+        (d / 'feature-spec.json').write_bytes(accepted_spec.encode('utf-8'))
     dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True).stdout
     from .policy import snapshot as policy_snapshot
     req = {"execution_policy": policy_snapshot(settings),
            "automatic_rework": {"version": 2, "limit": 0 if rework else settings.dev_auto_rework_limit, "scopes": {}}}
+    if feature_spec:
+        req['intake'] = {k: feature_spec[k] for k in ('id', 'spec_id', 'approval', 'path')}
+        req['intake']['spec_file'] = str(d / 'feature-spec.json')
     if rework:
         req["rework"] = rework
     if debate:                                             # Stake-Based Design Debate V1 replaces the critic
