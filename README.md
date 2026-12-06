@@ -136,6 +136,10 @@ inference. It rejects accepted steps, another job/round/member, corrupt output a
 The normal delivery path revalidates the full evidence chain and consumes the grant before
 inference. Repeating the same authorization never resets it; a further failure requires another
 explicit user decision. The original automatic allowance and all prior outputs remain unchanged.
+Failed explicit invocations remain spent even when the automatic retry was used on an earlier
+page. Governing development/rework deadlines are still enforced by the existing caller; ordinary
+standalone recovery keeps its existing per-invocation timeout rather than creating a new global
+deadline contract.
 
 Run the offline recovery regressions with `python3 -m unittest discover -s tests -v`.
 

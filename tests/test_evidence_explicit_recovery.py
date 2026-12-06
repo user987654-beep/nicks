@@ -49,6 +49,19 @@ class ExplicitRecoveryTests(unittest.TestCase):
         self.assertFalse(f.run().ok)
         self.assertEqual(len(f.calls), 3)
 
+    def test_failed_explicit_retry_on_later_page_cannot_repeat_on_resume(self):
+        f = self.f
+        f.replies = ['bad first page', f.ack(f.required),
+                     json.dumps({'requests': [f.optional]}), 'bad later page']
+        self.assertFalse(f.run().ok)
+        failed = f.steps()[-1]
+        recovery.authorize(f.store, failed, f.scope, 'authorized later page')
+        f.replies = [EvilResult(ok=False, error_class='timeout', error='failed explicit invocation')]
+        self.assertFalse(f.run().ok)
+        for _ in range(3):
+            self.assertFalse(f.run().ok)
+        self.assertEqual(len(f.calls), 5)
+
     def test_grant_rejects_stale_accepted_tampered_and_wrong_scope_steps(self):
         f = self.f
         failed = self.exhaust()

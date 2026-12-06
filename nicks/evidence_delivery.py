@@ -542,6 +542,10 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                     retry = store / 'ack-retry.json'
                     if retry.exists() and json.loads(retry.read_text()).get('sequence') == request['sequence']:
                         raise DeliveryError('automatic acknowledgment retry allowance exhausted after failed invocation')
+                    for reservation in (store / 'page-retry-grants').glob('*.used.json'):
+                        used = json.loads(reservation.read_text())
+                        if all(used.get(k) == request[k] for k in ('kind', 'page', 'sequence')):
+                            raise DeliveryError('explicit page retry allowance exhausted after failed invocation')
                 directory, step, response = call(prompt, 'page', page, span)
             while True:
                 try:
