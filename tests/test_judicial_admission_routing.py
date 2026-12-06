@@ -152,5 +152,52 @@ class JudicialAdmissionTests(unittest.TestCase):
         self.assertEqual(request.count(purpose), 1)
 
 
+class FinalPeerAdmissionTests(unittest.TestCase):
+    def exercise(self, shared):
+        from nicks import judicial_evidence as je, judicial_protocol as protocol
+        from nicks.evidence_bundle import create_bundle
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            peer = root / 'round' / 'peer'
+            manifest = create_bundle(peer / 'peer-bundle', 'artifact', [{'label': 'shared originals', 'data': shared.encode()}])
+            row = {'path': str(peer / 'packet.json'), 'sha256': delivery.digest(shared.encode()),
+                   'manifest_sha256': manifest_hash(manifest)}
+            job = {'id': 'job', 'params': {}, 'snapshot': {'snapshot_dir': str(root)}}
+            rnd = {'job_id': 'job', 'round': 1, 'artifact': 'artifact', 'evidence_path': str(root / 'round' / 'evidence.md')}
+            purpose = 'Independent private final response on the frozen peer packet.'
+            prompt = purpose+'\n\n=== FINAL SHARED PEER PACKET '+row['sha256']+' START ===\n'+shared+'\n=== FINAL SHARED PEER PACKET END ==='
+            self.assertLess(len(prompt.encode()), delivery.MAX_REQUEST)
+            self.assertFalse(delivery.fits_execution_budget(prompt))
+            runner = AdmittedRunner()
+            runner.version = lambda: 'mock admitted runner'
+            record = {'id': 'run', 'job_id': 'job', 'stage': 'nq1-vote', 'member': 'good',
+                      'dir': str(root / 'output'), 'prompt_sha256': delivery.digest(purpose.encode()),
+                      'status': 'ok', 'model': runner.model}
+            with patch.object(protocol, 'packet', return_value=(row, {'shared': shared})), \
+                 patch.object(je, 'bundle_row', return_value=None), \
+                 patch('nicks.evil._new_run', return_value=record), \
+                 patch('nicks.evil._finish_run', side_effect=lambda db, run, result: result), \
+                 patch('nicks.nickquisition._execute', side_effect=AssertionError('wrong generic final transport')):
+                result = je.final_response(None, job, rnd, 'good', runner, 'openai', runner.model, 60, purpose)
+            self.assertTrue(result.ok, result.error)
+            self.assertGreater(len(runner.calls), 1)
+            reference = json.loads((root / 'output' / 'delivery-ref.json').read_text())
+            self.assertEqual(Path(reference['bundle']).resolve(), (peer / 'peer-bundle').resolve())
+            self.assertEqual((root / 'output' / 'response.txt').read_text(), 'Independent synthetic assessment.')
+            with patch.object(protocol, 'packet', return_value=(row, {'shared': shared})), \
+                 patch.object(protocol, 'response', return_value={'text': 'Independent synthetic assessment.'}), \
+                 patch.object(je, 'replacement_review', return_value=None), \
+                 patch('nicks.ballot_recovery.final_purpose', return_value=purpose):
+                verified = je.final_delivery(None, job, rnd, 'good', record)
+            self.assertTrue(verified['delivery_sha256'])
+            self.assertEqual(verified['manifest_sha256'], manifest_hash(manifest))
+
+    def test_final_peer_raw_under_transport_limit_uses_verifiable_canonical_bundle(self):
+        self.exercise('x' * 579251)
+
+    def test_final_peer_serialized_unicode_expansion_uses_canonical_bundle(self):
+        self.exercise('☃' * 100000)
+
+
 if __name__ == '__main__':
     unittest.main()

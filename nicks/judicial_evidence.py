@@ -275,7 +275,7 @@ def final_response(db, job, rnd, member, runner, provider, model, timeout, purpo
     prompt = purpose+'\n\n=== FINAL SHARED PEER PACKET '+row['sha256']+' START ===\n'+value['shared']+'\n=== FINAL SHARED PEER PACKET END ==='
     # A scaled investigation remains scaled at final response. Inline finals use
     # the identical shared text; role instructions/own notes stay outside it.
-    bounded = bool(bundle_row(db,job['id'],rnd['round'])) or len(prompt.encode('utf-8')) > delivery.MAX_REQUEST
+    bounded = bool(bundle_row(db,job['id'],rnd['round'])) or not delivery.fits_execution_budget(prompt)
     if not bounded:
         return nq._execute(db, job, member, f"nq{rnd['round']}-vote", prompt, runner, provider, model, timeout)
     run = _new_run(db, job['id'], f"nq{rnd['round']}-vote", runner.version()+' (bounded subscription)',
