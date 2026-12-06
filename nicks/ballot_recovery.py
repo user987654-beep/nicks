@@ -6,6 +6,7 @@ three independent deliberations and ballots; original rounds remain immutable.
 from copy import copy
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -77,9 +78,21 @@ def target_identity(rnd):
 
 def bind_target(db, job, rnd):
     from . import nickquisition as nq
-    original = nq.build_evidence(db, job, rnd['artifact'], json.loads(rnd['gates']), rnd['round']).encode('utf-8')
-    if (hashlib.sha256(original).hexdigest() != rnd['evidence_sha256']
-            or Path(rnd['evidence_path']).read_bytes() != original):
+    saved = Path(rnd['evidence_path']).read_bytes()
+    if hashlib.sha256(saved).hexdigest() != rnd['evidence_sha256']:
+        raise ValueError('target differs from native evidence construction')
+    # Native sections use a fresh collision-free nonce. Re-render with the saved
+    # nonce, validating it against every original text; never rewrite old bytes.
+    candidates = dict.fromkeys(re.findall(rb'^=== DIFF ([0-9a-f]{16}) START ===$', saved, re.M))
+    for nonce in candidates:
+        try:
+            original = nq.build_evidence(db, job, rnd['artifact'], json.loads(rnd['gates']), rnd['round'],
+                                         boundary=nonce.decode('ascii')).encode('utf-8')
+        except ValueError:
+            continue  # An untrusted section can contain a lookalike boundary.
+        if original == saved:
+            break
+    else:
         raise ValueError('target differs from native evidence construction')
     db.execute('CREATE TABLE IF NOT EXISTS nq_ballot_recovery_targets '
                '(job_id TEXT NOT NULL, round INTEGER NOT NULL, record_sha256 TEXT NOT NULL, '

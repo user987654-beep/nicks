@@ -42,17 +42,17 @@ class BallotRecoveryTests(unittest.TestCase):
         self.stack.enter_context(patch.object(nq, '_round', side_effect=lambda db, job, number: self.rounds[number]))
         self.stack.enter_context(patch.object(nq, 'current_round', side_effect=lambda *a: self.rounds[self.current]))
         self.open_calls = []
-        self.stack.enter_context(patch.object(nq, 'build_evidence', return_value='new evidence'))
+        self.stack.enter_context(patch.object(nq, 'build_evidence', return_value='=== DIFF 0123456789abcdef START ===\nnew evidence'))
 
         def opened(db, job, **kwargs):
             self.open_calls.append(kwargs)
             if self.current == 1:
                 self.current = 2
                 evidence = self.root / 'round-2-evidence.md'
-                evidence.write_text('new evidence')
+                evidence.write_text('=== DIFF 0123456789abcdef START ===\nnew evidence')
                 self.rounds[2] = dict(self.rounds[1], round=2, opened_at=self.clock.return_value,
                                       evidence_path=str(evidence),
-                                      evidence_sha256=hashlib.sha256(b'new evidence').hexdigest())
+                                      evidence_sha256=hashlib.sha256(b'=== DIFF 0123456789abcdef START ===\nnew evidence').hexdigest())
             return self.rounds[2]
 
         self.real_open = nq.open_round
@@ -320,6 +320,44 @@ class BallotRecoveryTests(unittest.TestCase):
                            'scope': 'rework', 'assessments': [{'id': 'R-one', 'assessment': 'closed'},
                            {'id': 'R-two', 'assessment': 'closed'}], 'blockers': [], 'followups': []})
         self.assertIsNotNone(parse_ballot(text, 'a' * 64, self.job, self.rounds[1])[2])
+
+
+class NativeEvidenceBoundaryTests(unittest.TestCase):
+    def test_native_random_boundaries_roundtrip_without_rewriting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = DB(root / 'state.sqlite')
+            self.addCleanup(db.close)
+            job = {'id': 'job', 'params': {}, 'status': 'complete', 'snapshot': {'snapshot_dir': str(root)}}
+            gates = {'command': 'offline', 'blocking': False}
+            fake_marker = '=== DIFF abcdef0123456789 START ==='
+            with patch('nicks.evil._context', return_value=('head', 'base', fake_marker, 'unchanged original diff')), \
+                 patch('nicks.context.for_job', return_value={'included': []}), \
+                 patch.object(nq, 'rendered_sources', return_value='exact source bytes'), \
+                 patch.object(nq, 'council_responses', return_value=[]), \
+                 patch.object(nq, 'neutral_runs', return_value=[]), \
+                 patch.object(nq, 'job_dir', return_value=root):
+                original = nq.build_evidence(db, job, 'artifact', gates, 2)
+                different = nq.build_evidence(db, job, 'artifact', gates, 2)
+                self.assertNotEqual(original, different)  # real random native nonce
+                ep = root / 'evidence.md'
+                ep.write_text(original)
+                rnd = {'job_id': 'job', 'round': 2, 'artifact': 'artifact', 'gates': json.dumps(gates),
+                       'evidence_path': str(ep), 'evidence_sha256': hashlib.sha256(original.encode()).hexdigest(),
+                       'opened_at': 1}
+                recovery.bind_target(db, job, rnd)
+                self.assertEqual(ep.read_text(), original)
+                recovery.bind_target(db, job, rnd)
+                self.assertEqual(len(db.all('SELECT * FROM nq_ballot_recovery_targets')), 1)
+                # A lookalike delimiter inside the original brief cannot become
+                # the section delimiter, and all non-delimiter bytes still bind.
+                with self.assertRaises(ValueError):
+                    nq.build_evidence(db, job, 'artifact', gates, 2, boundary='abcdef0123456789')
+                changed = original.replace('unchanged original diff', 'invented source')
+                ep.write_text(changed)
+                rnd['evidence_sha256'] = hashlib.sha256(changed.encode()).hexdigest()
+                with self.assertRaises(ValueError):
+                    recovery.bind_target(db, job, rnd)
 
 
 if __name__ == '__main__':

@@ -304,7 +304,7 @@ def rendered_sources(snapshot):
     return '\n\n'.join(files) or '(no changed text files)'
 
 
-def build_evidence(db, job: dict, artifact: str, gates: dict, round_: int) -> str:
+def build_evidence(db, job: dict, artifact: str, gates: dict, round_: int, *, boundary: str | None = None) -> str:
     from .evil import _context
     head, base, brief, diff = _context(job)
     snap = Path(job["snapshot"]["snapshot_dir"])
@@ -362,7 +362,9 @@ def build_evidence(db, job: dict, artifact: str, gates: dict, round_: int) -> st
                             'These are prior findings and ballots, not votes on the current revision. '
                             'Recheck every finding against the corrected source; decide independently.\n'
                             + history['report'])
-    b = _boundary(*texts.values())
+    if boundary is not None and (not re.fullmatch(r'[0-9a-f]{16}', boundary) or any(boundary in t for t in (*texts.values(), brief))):
+        raise ValueError('saved evidence boundary is invalid or collides with original text')
+    b = boundary if boundary is not None else _boundary(*texts.values(), brief)
     sec = lambda title, key: f"=== {title} {b} START ===\n{texts[key].rstrip()}\n=== {title} {b} END ===\n"
     if history:
         historical = '\n' + sec('PRIOR JUDGMENT BEFORE CORRECTION, VERBATIM', 'history')
