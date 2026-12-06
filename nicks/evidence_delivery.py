@@ -504,8 +504,9 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
 
         def page_call(prompt, page, span):
             # Reuse a completed but not yet accepted execution after a crash.
-            # Only exact page/manifest identifier mistakes in a well-shaped ack
-            # receive an automatic retry. Final responses/ballots are never retried.
+            # A rejected page response shares the one durable acknowledgment
+            # retry, including malformed envelopes. Integrity failures and actual
+            # final submissions are outside this retry path.
             request = {'kind': 'page', 'page': page, 'sequence': len(receipts)+1,
                        'prompt_sha256': digest(prompt.encode('utf-8'))}
             candidates = [d for d in sorted((store / 'steps').glob('*'))
@@ -532,19 +533,22 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                         raise DeliveryError('automatic acknowledgment retry allowance exhausted after failed invocation')
                 directory, step, response = call(prompt, 'page', page, span)
             while True:
-                ack = envelope(response, 'ack')
-                if not isinstance(ack.get('notes'), str) or len(ack['notes']) > MAX_NOTE:
-                    raise DeliveryError('judge notes exceed bounded transport; nothing was silently truncated')
-                if ack.get('ack') == page and ack.get('manifest') == bundle_hash:
+                try:
+                    ack = envelope(response, 'ack')
+                    if not isinstance(ack.get('notes'), str) or len(ack['notes']) > MAX_NOTE:
+                        raise DeliveryError('judge notes exceed bounded transport; nothing was silently truncated')
+                    if ack.get('ack') != page or ack.get('manifest') != bundle_hash:
+                        raise DeliveryError('judge did not acknowledge the exact evidence page')
+                except DeliveryError as exc:
+                    reason = str(exc)
+                else:
                     return directory, step, response
-                failure = {'reason': 'judge did not acknowledge the exact evidence page',
+                failure = {'reason': reason,
                            'page': page, 'manifest': bundle_hash, 'response_sha256': step['response_sha256']}
                 save(directory / 'protocol-failure.json', failure)
                 retry = store / 'ack-retry.json'
                 if retry.exists():
                     raise DeliveryError('automatic acknowledgment retry allowance exhausted; original responses preserved')
-                if not isinstance(ack.get('ack'), str) or not isinstance(ack.get('manifest'), str):
-                    raise DeliveryError(failure['reason'])
                 if deadline is not None and time.monotonic() >= deadline:
                     raise DeliveryError('delivery time budget exhausted before acknowledgment retry')
                 # Reserve BEFORE inference. A crash cannot renew this allowance.

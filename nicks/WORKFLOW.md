@@ -237,9 +237,11 @@ Before running a review:
 8. Present the result. Start with the verdict line exactly as printed, then each member's vote, any dissent
     and blockers, and what remains unresolved. You may explain the verdict but cannot change it.
     - If it says INCOMPLETE, name the missing or invalid ballot and why.
-    - Bounded evidence delivery automatically retries one well-shaped acknowledgment with an incorrect page/manifest
-      identifier per judge/stage. The invalid output and retry reservation are durable; accepted receipts and ballots
-      are retained. Exhaustion stops explicitly. Final decisions and substantive rejections are never auto-retried.
+    - Bounded evidence delivery has one shared acknowledgment retry per judge/stage for a malformed page response
+      or incorrect page/manifest identifier. Resume can use an unspent retry for an archived malformed pending
+      response. Original bytes, failure records and the reservation are retained; accepted receipts and ballots
+      are unchanged. Exhaustion stops explicitly. Evidence integrity failures, uncertain interrupted inference,
+      actual final submissions and substantive rejections are never retried by this page-response allowance.
     - `--retry-failed` remains the explicit recovery of failed *executions*, when authorized; it cannot fabricate
       acknowledgment or renew an exhausted automatic acknowledgment allowance.
     - A new deliberation needs an explicit `open --new-round`; never start one because you dislike the result.

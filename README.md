@@ -111,6 +111,15 @@ Accepted receipts, archived attempts, reviewer identity and acknowledgment retry
 are retained. No replacement candidate or development rerun is needed. `nickquisition scale`
 is only for eligible historical rounds that already exist. Automatic rework behavior is unchanged.
 
+A malformed page acknowledgment (including a premature ballot instead of an acknowledgment)
+uses the same single retry as an incorrect page or manifest identifier. On resume, an archived
+malformed pending response can use that allowance if it is still unspent. The original response
+and failure remain archived; only a fresh valid acknowledgment can accept the page. Restarting
+does not replenish the allowance or repeat locked ballots. Evidence corruption and uncertain
+interrupted inference still stop without retry. This recovery applies to both host skills.
+
+Run the offline recovery regressions with `python3 -m unittest discover -s tests -v`.
+
 After this release is published, upgrade the checkout used by the installer:
 
 ```sh
