@@ -259,6 +259,24 @@ class AcknowledgmentRecoveryTests(unittest.TestCase):
         self.assertIn('actual model/provider changed', result.error)
         self.assertFalse(any((p / 'receipt.json').exists() for p in f.steps()))
 
+    def test_pending_requires_successful_model_matching_invocation(self):
+        invalid = [None, {}, [], {'ok': False, 'model': 'test-model'},
+                   {'ok': 1, 'model': 'test-model'}, {'ok': True, 'model': 'other-model'}]
+        for i, value in enumerate(invalid):
+            with self.subTest(invocation=value):
+                f = DeliveryFixture(self.root / str(i))
+                self.seed_pending(f, 'bad')
+                path = f.steps()[0] / 'invocation.json'
+                if value is None:
+                    path.unlink()
+                else:
+                    path.write_text(json.dumps(value))
+                result = f.run()
+                self.assertFalse(result.ok)
+                self.assertIn('no duplicate inference', result.error)
+                self.assertEqual(len(f.calls), 1)
+                self.assertFalse((f.store / 'ack-retry.json').exists())
+
     def test_malformed_actual_completion_does_not_use_page_retry(self):
         f = DeliveryFixture(self.root)
         f.replies = [f.ack(f.required), f.body]

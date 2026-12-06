@@ -522,6 +522,13 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                 validate_steps(bundle_dir, bundle_hash, scope, pinned['model'], pinned['provider'],
                                [{'kind': s['kind'], 'page': s['page']} for _, s in receipts] + [{'kind': 'page', 'page': page}],
                                [{'directory': d, 'record': s} for d, s in chain], view=view)
+                result = directory / 'invocation.json'
+                if not result.exists():
+                    raise DeliveryError('pending page lacks a successful invocation; no duplicate inference')
+                invocation = json.loads(result.read_text())
+                if (not isinstance(invocation, dict) or invocation.get('ok') is not True
+                        or invocation.get('model') != pinned['model']):
+                    raise DeliveryError('pending page invocation is not successful or model-matching; no duplicate inference')
                 response = (directory / 'response.txt').read_bytes().decode('utf-8')
             else:
                 if directory:
