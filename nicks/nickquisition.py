@@ -568,13 +568,18 @@ def open_round(db, job_id: str, *, test_cmd: str | None = None, new_round: bool 
     with job_lock(job_id):
         job = db.get_job(job_id)
         cur = current_round(db, job_id)
+        from .ballot_recovery import row as recovery_row
         if expected_parent_round is not None:
+            if recovery_row(db, job_id, expected_parent_round + 1) is None:
+                raise NickquisitionError('ballot recovery requires a recorded authorization')
             if cur and cur['round'] == expected_parent_round + 1:
                 return {**cur, 'reused': True}
             if not cur or cur['round'] != expected_parent_round:
                 raise NickquisitionError('ballot recovery source round changed')
         if cur and not new_round:
             return {**cur, "reused": True}
+        if expected_parent_round is None and recovery_row(db, job_id, (cur['round'] + 1) if cur else 1):
+            raise NickquisitionError('next round is reserved for explicit ballot recovery; resume retry-ballots')
         if not db.latest_decision(job_id, "good", "provisional"):
             raise NickquisitionError("Phase A is incomplete: Good Nick has no provisional assessment "
                                      "(`nicks verdict <job> --stage provisional ...`)")

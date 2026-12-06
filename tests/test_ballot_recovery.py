@@ -21,6 +21,7 @@ class BallotRecoveryTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         folder = self.stack.enter_context(tempfile.TemporaryDirectory())
         self.root = Path(folder)
+        self.stack.enter_context(patch('nicks.review.job_dir', return_value=self.root))
         self.db = DB(Path(folder) / 'state.sqlite')
         self.addCleanup(self.db.close)
         self.job = {'id': 'job', 'params': {'judicial_protocol': {'bound': True},
@@ -256,6 +257,62 @@ class BallotRecoveryTests(unittest.TestCase):
             self.assertEqual(result['round'], 2)
             with self.assertRaises(nq.NickquisitionError):
                 self.real_open(self.db, 'job', new_round=True, expected_parent_round=5)
+
+    def test_reservation_blocks_ordinary_round_open_after_interruption(self):
+        with patch.object(nq, 'open_round', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.authorize()
+        with patch.object(self.db, 'get_job', return_value=self.job):
+            with self.assertRaisesRegex(nq.NickquisitionError, 'reserved'):
+                self.real_open(self.db, 'job', new_round=True)
+        self.assertEqual(self.current, 1)
+        self.assertEqual(self.authorize()['round'], 2)
+
+    def test_authorization_and_native_open_share_exclusive_lock(self):
+        from nicks.review import JobLocked
+        with nq.job_lock('job'):
+            with self.assertRaises(JobLocked):
+                self.authorize()
+            with self.assertRaises(JobLocked):
+                self.real_open(self.db, 'job', new_round=True)
+        self.assertIsNone(recovery.row(self.db, 'job', 2))
+        self.assertEqual(self.authorize()['round'], 2)
+
+    def test_expected_parent_without_authorization_cannot_adopt_existing_round(self):
+        self.rounds[2] = dict(self.rounds[1], round=2)
+        self.current = 2
+        with patch.object(self.db, 'get_job', return_value=self.job):
+            with self.assertRaisesRegex(nq.NickquisitionError, 'recorded authorization'):
+                self.real_open(self.db, 'job', new_round=True, expected_parent_round=1)
+
+    def test_bounded_final_recomputes_clock_after_packet_preparation(self):
+        from nicks import judicial_evidence, judicial_protocol
+        self.authorize()
+        self.clock.return_value = 1050
+        runner = types.SimpleNamespace(version=lambda: 'test')
+        job, _, seconds = recovery.runtime(self.db, self.job, self.rounds[2], runner, 1000)
+        self.assertEqual(seconds, 50)
+        job['snapshot'] = {'snapshot_dir': str(self.root)}
+        captured = []
+
+        class StopBeforeInference(Exception):
+            pass
+
+        def packet(*args):
+            self.clock.return_value = 1095
+            return {'path': str(self.root / 'peer.json'), 'sha256': 'shared', 'manifest_sha256': 'manifest'}, {'shared': 'frozen'}
+
+        def run(*args, **kwargs):
+            captured.append(kwargs['deadline'])
+            raise StopBeforeInference
+
+        with patch.object(judicial_protocol, 'packet', side_effect=packet), \
+             patch.object(judicial_evidence, 'bundle_row', return_value=True), \
+             patch('nicks.evil._new_run', return_value={'dir': str(self.root)}), \
+             patch.object(judicial_evidence.time, 'monotonic', return_value=2000), \
+             patch.object(judicial_evidence.delivery, 'run', side_effect=run), \
+             self.assertRaises(StopBeforeInference):
+            judicial_evidence.final_response(self.db, job, self.rounds[2], 'good', runner, 'role', 'model', seconds, 'purpose')
+        self.assertEqual(captured, [2005])
 
     def test_array_assessments_remain_invalid_no_parser_relaxation(self):
         from nicks.rework import parse_ballot

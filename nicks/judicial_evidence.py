@@ -269,6 +269,9 @@ def final_response(db, job, rnd, member, runner, provider, model, timeout, purpo
     from . import judicial_protocol as protocol, nickquisition as nq
     from .evil import _new_run, _finish_run
     row, value = protocol.packet(db, job, rnd)
+    from .rework import limit
+    if '_ballot_recovery_deadline' in job:
+        timeout = limit({'deadline': job['_ballot_recovery_deadline']}, timeout)
     prompt = purpose+'\n\n=== FINAL SHARED PEER PACKET '+row['sha256']+' START ===\n'+value['shared']+'\n=== FINAL SHARED PEER PACKET END ==='
     # A scaled investigation remains scaled at final response. Inline finals use
     # the identical shared text; role instructions/own notes stay outside it.

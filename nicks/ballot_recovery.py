@@ -99,30 +99,32 @@ def authorize(db, job, source, reason, seconds):
         raise ValueError('retry-ballots requires an explicit source round, user reason and 60..7200 seconds')
     if not job.get('params', {}).get('judicial_protocol') or not job['params'].get('rework'):
         raise ValueError('ballot recovery requires the orchestrated Delta protocol')
-    nq.require_council(db, job['id'])
-    parent = parent_identity(db, job, source)
-    current = nq.current_round(db, job['id'])
-    target = source + 1
-    saved = row(db, job['id'], target)
-    if current is None or current['round'] not in (source, target):
-        raise ValueError('source is not the latest recoverable round')
-    if current['round'] == target and saved is None:
-        raise ValueError('a later round already exists without this authorization')
-    if saved is None:
-        now = time.time()
-        value = {'version': 1, 'job_id': job['id'], 'source_round': source, 'round': target,
-                 'parent': parent, 'reason': reason.strip(), 'seconds': seconds,
-                 'authorized_at': now, 'deadline': now + seconds}
-        db.execute('CREATE TABLE IF NOT EXISTS nq_ballot_recoveries '
-                   '(job_id TEXT NOT NULL, round INTEGER NOT NULL, record TEXT NOT NULL, '
-                   'record_sha256 TEXT NOT NULL, PRIMARY KEY(job_id,round))')
-        for action in ('UPDATE', 'DELETE'):
-            db.execute(f"CREATE TRIGGER IF NOT EXISTS nq_ballot_recoveries_no_{action.lower()} "
-                       f"BEFORE {action} ON nq_ballot_recoveries BEGIN "
-                       "SELECT RAISE(ABORT,'ballot recovery authorizations are immutable'); END")
-        db.execute('INSERT OR IGNORE INTO nq_ballot_recoveries VALUES (?,?,?,?)',
-                   (job['id'], target, encoded(value), digest(value)))
+    # Reserve under the same lock used by every native round opener.
+    with nq.job_lock(job['id']):
+        nq.require_council(db, job['id'])
+        parent = parent_identity(db, job, source)
+        current = nq.current_round(db, job['id'])
+        target = source + 1
         saved = row(db, job['id'], target)
+        if current is None or current['round'] not in (source, target):
+            raise ValueError('source is not the latest recoverable round')
+        if current['round'] == target and saved is None:
+            raise ValueError('a later round already exists without this authorization')
+        if saved is None:
+            now = time.time()
+            value = {'version': 1, 'job_id': job['id'], 'source_round': source, 'round': target,
+                     'parent': parent, 'reason': reason.strip(), 'seconds': seconds,
+                     'authorized_at': now, 'deadline': now + seconds}
+            db.execute('CREATE TABLE IF NOT EXISTS nq_ballot_recoveries '
+                       '(job_id TEXT NOT NULL, round INTEGER NOT NULL, record TEXT NOT NULL, '
+                       'record_sha256 TEXT NOT NULL, PRIMARY KEY(job_id,round))')
+            for action in ('UPDATE', 'DELETE'):
+                db.execute(f"CREATE TRIGGER IF NOT EXISTS nq_ballot_recoveries_no_{action.lower()} "
+                           f"BEFORE {action} ON nq_ballot_recoveries BEGIN "
+                           "SELECT RAISE(ABORT,'ballot recovery authorizations are immutable'); END")
+            db.execute('INSERT OR IGNORE INTO nq_ballot_recoveries VALUES (?,?,?,?)',
+                       (job['id'], target, encoded(value), digest(value)))
+            saved = row(db, job['id'], target)
     value = json.loads(saved['record'])
     if (digest(value) != saved['record_sha256'] or value['parent'] != parent
             or value['reason'] != reason.strip() or value['seconds'] != seconds):
