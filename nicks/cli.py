@@ -493,6 +493,10 @@ def cmd_nickquisition(args) -> int:
     if args.action in ('open', 'run', 'convene'):
         nq.require_council(db, job['id'], args.allow_incomplete_council)
     _restore_policy(args, settings, job["params"].get("execution_policy"))
+    if args.action == 'retry-ballots':
+        from .ballot_recovery import authorize
+        print(json.dumps(authorize(db, job, args.round, args.reason, args.max_seconds), indent=2))
+        return EXIT_OK
     if args.action == 'retry-page':
         from .evidence_recovery import authorize_job_page
         print(json.dumps(authorize_job_page(db, job, args.failed_step, args.reason), indent=2))
@@ -1268,7 +1272,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     nq = sub.add_parser("nickquisition", help="The Nickquisition: open a round, Good Nick's ballot, convene Evil and "
                                               "Neutral Nick, inspect, and the authoritative verdict")
-    nq.add_argument("action", choices=["run", "open", "scale", "submit", "convene", "show", "verdict", "retry-page"],
+    nq.add_argument("action", choices=["run", "open", "scale", "submit", "convene", "show", "verdict", "retry-page", "retry-ballots"],
                     help="open runs any missing Phase A work of Evil and Neutral Nick itself")
     nq.add_argument("job", nargs="?", help="job id or prefix (default: latest)")
     nq.add_argument("--test-cmd", help="open: objective test command, run on base and reviewed revision in a jail")
@@ -1281,7 +1285,9 @@ def build_parser() -> argparse.ArgumentParser:
     nq.add_argument("--file", help="submit: deliberation text file ('-' or omitted: stdin)")
     nq.add_argument("--retry-failed", action="store_true", help="convene: re-run member executions that failed")
     nq.add_argument('--failed-step', help='retry-page: exact failed step directory relative to this job')
-    nq.add_argument('--reason', help='retry-page: explicit user authorization reason for one additional page attempt')
+    nq.add_argument('--reason', help='retry-page/retry-ballots: explicit user authorization reason')
+    nq.add_argument('--max-seconds', type=int, default=3600,
+                    help='retry-ballots: separately authorized recovery deadline (60..7200 seconds)')
     nq.add_argument('--allow-incomplete-council', metavar='REASON',
                     help='explicit, recorded exception to required review/reconciliation ordering (never fabricates coverage)')
     nq.add_argument("--round", type=int, help="show/verdict: round number (default: latest)")

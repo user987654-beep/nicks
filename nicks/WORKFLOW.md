@@ -253,6 +253,15 @@ Before running a review:
       as evidence. Final responses saved before a crash are verified and reused, never reinferred; uncertain
       final invocations stop explicitly.
     - A new deliberation needs an explicit `open --new-round`; never start one because you dislike the result.
+    - For a released, intact INCOMPLETE Delta round whose three submissions are terminal but a ballot has
+      invalid scope structure, explicit user authorization can open a separately budgeted recovery:
+      `nickquisition retry-ballots JOB --round SOURCE_ROUND --reason "<user authorization>" --max-seconds 3600`,
+      then `nickquisition run JOB`. This obtains three fresh deliberations and ballots with exact format guidance;
+      it never edits, copies, reinterprets or counts an old invalid ballot. The source round, plan deadline,
+      scope, reviews and all original submissions remain unchanged. The new judicial-only authorization is
+      immutable and idempotent; repetition cannot renew its deadline. A confirmed test regression, valid REJECT,
+      missing execution, integrity failure or other ballot failure is ineligible. Do not invoke this automatically
+      or to replace a substantive rejection. Each subsequent malformed round needs separate user authorization.
 
 `convene` and `verdict` exit with 0 for APPROVED, 2 for REJECTED or BLOCKED, and 3 for INCOMPLETE. A non-zero
 exit here is the verdict, not a tool failure. `nicks nickquisition verdict <job>` recomputes the verdict and checks

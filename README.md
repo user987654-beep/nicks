@@ -68,6 +68,14 @@ Judicial routing checks the complete serialized request and reserves runner meta
 before choosing inline delivery. Requests that do not fit use the existing immutable
 paged evidence protocol without raising execution limits or shortening originals.
 
+Released INCOMPLETE Delta rounds with terminal malformed scope ballots have an explicit
+user-authorized recovery command: `nicks nickquisition retry-ballots JOB --round SOURCE_ROUND
+--reason "user authorization" --max-seconds 3600`, followed by `nickquisition run JOB`.
+It preserves every original ballot and opens one new round for three fresh judgments,
+with a separately recorded deadline and exact schema guidance. Repeating the command
+does not renew the budget; substantive rejection, missing execution and integrity failure
+remain ineligible.
+
 Architect, automatic rework and implementation requests retain large original requirements,
 verdicts and amendment history in immutable, SHA-256 indexed evidence. File-capable models get
 read-only mounts inside their execution sandboxes. Tool-less workers receive every original

@@ -784,7 +784,9 @@ def _transport(prompt, job, member, stage, runner, provider, model, out, timeout
     from .nickquisition import artifact_identity
     from .evidence_sources import source_entries, changed_sources, classify_source
     from .rework import limit
-    timeout = limit(job.get("params", {}).get("rework"), timeout)
+    clock = ({'deadline': job['_ballot_recovery_deadline']} if '_ballot_recovery_deadline' in job
+             else job.get('params', {}).get('rework'))
+    timeout = limit(clock, timeout)
     artifact = artifact_identity(job)[0]
     original_prompt = prompt
     if stage in ('attack', 'challenge') and hasattr(runner, 's') and not job.get('params', {}).get('rework'):

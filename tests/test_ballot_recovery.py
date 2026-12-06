@@ -1,0 +1,210 @@
+"""Offline authorization, clock, identity and immutable-round recovery tests."""
+import copy
+import json
+import sqlite3
+import tempfile
+import types
+import unittest
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+from unittest.mock import patch
+
+from nicks import ballot_recovery as recovery, nickquisition as nq
+from nicks.db import DB
+from nicks.dev import PlanError
+
+
+class BallotRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        folder = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.db = DB(Path(folder) / 'state.sqlite')
+        self.addCleanup(self.db.close)
+        self.job = {'id': 'job', 'params': {'judicial_protocol': {'bound': True},
+                    'rework': {'deadline': 1, 'blockers': [{'id': 'R-one'}, {'id': 'R-two'}]}}}
+        self.rounds = {1: {'job_id': 'job', 'round': 1, 'artifact': 'artifact',
+                          'evidence_sha256': 'original-evidence', 'opened_at': 10,
+                          'gates': json.dumps({'command': 'offline verification', 'blocking': False})}}
+        self.current = 1
+        self.ballots = {m: {'valid': m == 'good', 'vote': 'APPROVE' if m == 'good' else None,
+                            'reason': None if m == 'good' else 'invalid Delta scope evidence: wrong shape',
+                            'record_sha256': 'immutable-' + m} for m in nq.MEMBERS}
+        self.verdict = {'verdict': 'INCOMPLETE', 'integrity': 'ok', 'delivery_integrity': 'ok', 'missing': []}
+        self.clock = self.stack.enter_context(patch.object(recovery.time, 'time', return_value=1000))
+        self.stack.enter_context(patch.object(nq, 'require_council'))
+        self.stack.enter_context(patch.object(nq, 'verify', side_effect=lambda *a: dict(self.verdict)))
+        self.stack.enter_context(patch.object(nq, 'publication_ready', return_value=True))
+        self.stack.enter_context(patch.object(nq, 'ballots', side_effect=lambda *a: copy.deepcopy(self.ballots)))
+        self.stack.enter_context(patch.object(nq, '_round', side_effect=lambda db, job, number: self.rounds[number]))
+        self.stack.enter_context(patch.object(nq, 'current_round', side_effect=lambda *a: self.rounds[self.current]))
+        self.open_calls = []
+
+        def opened(db, job, **kwargs):
+            self.open_calls.append(kwargs)
+            if self.current == 1:
+                self.current = 2
+                self.rounds[2] = dict(self.rounds[1], round=2, opened_at=self.clock.return_value,
+                                      evidence_sha256='new-evidence')
+            return self.rounds[2]
+
+        self.real_open = nq.open_round
+        self.stack.enter_context(patch.object(nq, 'open_round', side_effect=opened))
+
+    def authorize(self, reason='User explicitly authorized another necessary recovery cycle.', seconds=100):
+        return recovery.authorize(self.db, self.job, 1, reason, seconds)
+
+    def test_explicit_recovery_preserves_old_records_and_original_budget(self):
+        before = copy.deepcopy((self.job, self.rounds[1], self.ballots))
+        result = self.authorize()
+        self.assertEqual(result['round'], 2)
+        self.assertEqual(result['deadline'], 1100)
+        self.assertEqual((self.job, self.rounds[1], self.ballots), before)
+        self.assertEqual(self.open_calls, [{'new_round': True, 'test_cmd': 'offline verification',
+                                           'expected_parent_round': 1}])
+        self.assertFalse(any(k.startswith('vote') for k in result))
+
+    def test_repeated_authorization_reuses_budget_and_round(self):
+        first = self.authorize()
+        self.clock.return_value = 1090
+        self.assertEqual(self.authorize(), first)
+        self.assertEqual(len(self.open_calls), 1)
+        self.assertEqual(len(self.db.all('SELECT * FROM nq_ballot_recoveries')), 1)
+        with self.assertRaises(ValueError):
+            self.authorize(seconds=200)
+        with self.assertRaises(ValueError):
+            self.authorize(reason='a different authorization')
+
+    def test_authorization_rows_cannot_be_updated_or_deleted(self):
+        self.authorize()
+        for sql in ('UPDATE nq_ballot_recoveries SET record=record', 'DELETE FROM nq_ballot_recoveries'):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute(sql)
+
+    def test_missing_authority_or_bad_budget_never_opens_round(self):
+        for source, reason, seconds in ((None, 'user', 100), (1, '', 100), (1, 'user', 59),
+                                        (1, 'user', 7201), (True, 'user', 100)):
+            with self.subTest(source=source, reason=reason, seconds=seconds), self.assertRaises(ValueError):
+                recovery.authorize(self.db, self.job, source, reason, seconds)
+        self.assertEqual(self.open_calls, [])
+        self.assertIsNone(recovery.row(self.db, 'job', 2))
+
+    def test_only_intact_terminal_format_failures_qualify(self):
+        for field, value in (('verdict', 'REJECTED'), ('verdict', 'APPROVED'),
+                             ('integrity', 'bad'), ('delivery_integrity', 'bad'), ('missing', ['evil'])):
+            prior = self.verdict[field]
+            self.verdict[field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                self.authorize()
+            self.verdict[field] = prior
+        self.ballots['good']['vote'] = 'REJECT'
+        with self.assertRaises(ValueError):
+            self.authorize()
+        self.ballots['good']['vote'] = 'APPROVE'
+        self.ballots['evil']['reason'] = 'wrong artifact'
+        with self.assertRaises(ValueError):
+            self.authorize()
+        self.assertEqual(self.open_calls, [])
+
+    def test_gates_and_later_unrelated_round_cannot_be_bypassed(self):
+        self.rounds[1]['gates'] = json.dumps({'blocking': True})
+        with self.assertRaises(ValueError):
+            self.authorize()
+        self.rounds[1]['gates'] = json.dumps({'blocking': False})
+        self.rounds[2] = dict(self.rounds[1], round=2)
+        self.current = 2
+        with self.assertRaises(ValueError):
+            self.authorize()
+
+    def test_new_clock_is_scoped_to_judging_and_does_not_mutate_runner_policy(self):
+        self.authorize()
+        settings = types.SimpleNamespace(rework_context={'path': 'old'}, subscriptions='codex-only', mode='restricted')
+        runner = types.SimpleNamespace(s=settings, provider='openai', model='pinned', pinned=True)
+        self.clock.return_value = 1050
+        job, current, seconds = recovery.runtime(self.db, self.job, self.rounds[2], runner, 1000)
+        self.assertEqual(seconds, 50)
+        self.assertEqual(job['params'], self.job['params'])
+        self.assertEqual(job['_ballot_recovery_deadline'], 1100)
+        self.assertNotIn('_ballot_recovery_deadline', self.job)
+        self.assertIsNone(current.s.rework_context)
+        self.assertEqual((current.model, current.provider, current.pinned), ('pinned', 'openai', True))
+        self.assertEqual((current.s.subscriptions, current.s.mode), ('codex-only', 'restricted'))
+        self.assertEqual(settings.rework_context, {'path': 'old'})
+        self.clock.return_value = 1101
+        with self.assertRaisesRegex(PlanError, 'deadline exhausted'):
+            recovery.runtime(self.db, self.job, self.rounds[2], runner, 1000)
+        self.assertEqual(self.authorize()['deadline'], 1100)  # inspection does not renew it
+
+    def test_no_authorization_retains_existing_expired_plan_clock(self):
+        with self.assertRaisesRegex(PlanError, 'deadline exhausted'):
+            recovery.runtime(self.db, self.job, self.rounds[1], object(), 100)
+        self.assertIsNone(recovery.row(self.db, 'job', 1))
+
+    def test_interruption_before_round_creation_preserves_the_reserved_deadline(self):
+        with patch.object(nq, 'open_round', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.authorize()
+        self.assertEqual(self.current, 1)
+        self.clock.return_value = 1050
+        result = self.authorize()
+        self.assertEqual(result['deadline'], 1100)
+        self.assertEqual(len(self.db.all('SELECT * FROM nq_ballot_recoveries')), 1)
+
+    def test_interruption_after_round_creation_does_not_open_another_round(self):
+        with patch.object(recovery, 'load', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.authorize()
+        self.assertEqual(self.current, 2)
+        self.clock.return_value = 1050
+        self.assertEqual(self.authorize()['deadline'], 1100)
+        self.assertEqual(len(self.open_calls), 1)
+
+    def test_unscoped_or_unorchestrated_jobs_cannot_gain_recovery_budget(self):
+        for field in ('rework', 'judicial_protocol'):
+            value = self.job['params'].pop(field)
+            with self.assertRaises(ValueError):
+                self.authorize()
+            self.job['params'][field] = value
+        self.assertEqual(self.open_calls, [])
+
+    def test_parent_record_or_target_gate_change_blocks_dispatch(self):
+        self.authorize()
+        self.ballots['good']['record_sha256'] = 'changed'
+        with self.assertRaises(ValueError):
+            recovery.load(self.db, self.job, self.rounds[2])
+        self.ballots['good']['record_sha256'] = 'immutable-good'
+        self.rounds[2]['gates'] = json.dumps({'command': 'different'})
+        with self.assertRaises(ValueError):
+            recovery.load(self.db, self.job, self.rounds[2])
+
+    def test_old_purpose_bytes_unchanged_new_guidance_has_no_previous_vote(self):
+        with patch('nicks.judicial_protocol.final_purpose', return_value='frozen original purpose'):
+            self.assertEqual(recovery.final_purpose(self.db, self.job, self.rounds[1], 'evil', 'packet'),
+                             'frozen original purpose')
+            self.authorize()
+            text = recovery.final_purpose(self.db, self.job, self.rounds[2], 'evil', 'packet')
+            self.assertTrue(text.startswith('frozen original purpose'))
+            self.assertIn('either APPROVE or REJECT', text)
+            self.assertIn('"R-one": "<your assessment>"', text)
+            self.assertIn('"R-two": "<your assessment>"', text)
+            self.assertNotIn('immutable-good', text)
+            self.clock.return_value = 1200
+            self.assertEqual(text, recovery.final_purpose(self.db, self.job, self.rounds[2], 'evil', 'packet'))
+
+    def test_open_round_expected_parent_makes_interrupted_creation_idempotent(self):
+        self.authorize()
+        with patch.object(self.db, 'get_job', return_value=self.job), patch('nicks.nickquisition.job_lock', return_value=nullcontext()):
+            result = self.real_open(self.db, 'job', new_round=True, expected_parent_round=1)
+            self.assertTrue(result['reused'])
+            self.assertEqual(result['round'], 2)
+            with self.assertRaises(nq.NickquisitionError):
+                self.real_open(self.db, 'job', new_round=True, expected_parent_round=5)
+
+    def test_array_assessments_remain_invalid_no_parser_relaxation(self):
+        from nicks.rework import parse_ballot
+        text = json.dumps({'artifact': 'a' * 64, 'vote': 'APPROVE', 'justification': 'Own assessment',
+                           'scope': 'rework', 'assessments': [{'id': 'R-one', 'assessment': 'closed'},
+                           {'id': 'R-two', 'assessment': 'closed'}], 'blockers': [], 'followups': []})
+        self.assertIsNotNone(parse_ballot(text, 'a' * 64, self.job, self.rounds[1])[2])
+
+
+if __name__ == '__main__':
+    unittest.main()

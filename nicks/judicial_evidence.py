@@ -315,7 +315,8 @@ def final_delivery(db, job, rnd, member, run):
         raise ValueError('final response is not attributed to this member/round')
     text = protocol.response(run)['text']
     own = replacement_review(db, job, rnd, member, run)
-    purpose = protocol.final_purpose(job, rnd, member, row['sha256'], own)
+    from .ballot_recovery import final_purpose
+    purpose = final_purpose(db, job, rnd, member, row['sha256'], own)
     directory = Path(run['dir'])
     ref = directory/'delivery-ref.json'
     if not ref.exists():

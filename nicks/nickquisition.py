@@ -560,13 +560,19 @@ def ensure_phase_a(db, job_id: str, settings, runners: dict, good_model: str | N
 
 
 def open_round(db, job_id: str, *, test_cmd: str | None = None, new_round: bool = False, gate_timeout: float = 300,
-               settings=None, runners: dict | None = None, good_model: str | None = None, log=lambda m: None) -> dict:
+               settings=None, runners: dict | None = None, good_model: str | None = None, log=lambda m: None,
+               expected_parent_round: int | None = None) -> dict:
     require_council(db, job_id)
     if runners is not None and not (current_round(db, job_id) and not new_round):
         ensure_phase_a(db, job_id, settings, runners, good_model, log)
     with job_lock(job_id):
         job = db.get_job(job_id)
         cur = current_round(db, job_id)
+        if expected_parent_round is not None:
+            if cur and cur['round'] == expected_parent_round + 1:
+                return {**cur, 'reused': True}
+            if not cur or cur['round'] != expected_parent_round:
+                raise NickquisitionError('ballot recovery source round changed')
         if cur and not new_round:
             return {**cur, "reused": True}
         if not db.latest_decision(job_id, "good", "provisional"):
@@ -784,7 +790,9 @@ def _fallback_blind_review(db, job: dict, rnd: dict, runner, provider: str, mode
         return done[-1]
     prompt, _ = frozen_neutral_prompt(job, settings)
     log(f"{NAMES['neutral']}: {provider}/{model} writes its own blind review before seeing any evidence")
-    run = _execute(db, job, "neutral", stage, prompt, runner, provider, model, settings.neutral_timeout)
+    from .ballot_recovery import runtime
+    job, runner, timeout = runtime(db, job, rnd, runner, settings.neutral_timeout)
+    run = _execute(db, job, "neutral", stage, prompt, runner, provider, model, timeout)
     if run["status"] != "ok":
         log(f"{NAMES['neutral']}: replacement blind review failed ({run['error_class']}); it cannot vote")
         return None
@@ -802,8 +810,8 @@ def _member_attempt(db, job: dict, rnd: dict, member: str, runner, provider: str
     """One deliberation + vote with a given model. Returns 'ballot', 'failed' or 'refused'. A replacement Neutral model
     (not the Phase A blind reviewer) deliberates and votes only with its own blind review (`own_review`)."""
     from . import judicial_protocol as protocol
-    from .rework import limit
-    timeout = limit(job.get("params", {}).get("rework"), timeout)
+    from .ballot_recovery import runtime
+    job, runner, timeout = runtime(db, job, rnd, runner, timeout)
     r = rnd["round"]
     evidence = _read(rnd["evidence_path"])
     original = _blind_reviewer_model(db, job["id"])
@@ -877,7 +885,8 @@ def _peer_vote(db, job, rnd, member, runner, provider, model, timeout, log, own_
     from . import judicial_protocol as protocol
     from .judicial_evidence import final_response, ballot_delivery
     row, packet = protocol.packet(db, job, rnd)
-    purpose = protocol.final_purpose(job, rnd, member, row['sha256'], own_review)
+    from .ballot_recovery import final_purpose
+    purpose = final_purpose(db, job, rnd, member, row['sha256'], own_review)
     stage = f"nq{rnd['round']}-vote"
     v = db.latest_ok_run(job['id'], stage, member=member)
     if not v:

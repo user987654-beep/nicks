@@ -31,3 +31,7 @@ Haiku development is available through tool-less JSON proposals applied by Pytho
 Large Nickquisition jobs use bounded original-evidence delivery on both hosts. Use `nickquisition run` to resume acknowledged delivery and existing ballots. `nickquisition scale`
 explicitly continues an intact previous INCOMPLETE round without ballots. Never bypass missing delivery
 receipts with a manual ballot or summarize originals for another judge.
+
+For user-authorized recovery of a released INCOMPLETE Delta round with terminal malformed scope ballots,
+use the shared `retry-ballots` workflow. It preserves the old round and obtains three fresh ballots under
+one separately recorded judicial budget; it cannot retry a substantive rejection or renew an existing allowance.
