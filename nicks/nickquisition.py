@@ -544,6 +544,67 @@ def require_council(db, job_id, exception=None):
         raise NickquisitionError('; '.join(problems))
 
 
+PROVIDER_NAMES = {"anthropic": "Claude", "openai": "Codex"}
+
+
+def _refused_providers(db, job_id: str, stage: str, member: str) -> set:
+    """Providers whose safety filter refused this member's stage. They are never asked again with this evidence."""
+    out = set()
+    for r in db.adversary_runs(job_id, stage, member=member):
+        if r["status"] == "ok" or r["error_class"] != "refused":
+            continue
+        record = Path(r["dir"]) / "refusals.json"
+        if record.exists():
+            out.update(json.loads(record.read_text()))
+        elif r.get("model"):       # runs recorded before refusals.json: the refusing model names its provider
+            out.add("anthropic" if r["model"].startswith("claude") else "openai")
+    return out
+
+
+def _record_refusal(run: dict, runner) -> None:
+    providers = {runner.provider} if getattr(runner, "provider", None) else set()
+    selection = Path(run["dir"]) / "selection.json"
+    if selection.exists():
+        try:
+            providers.update(x["provider"] for x in json.loads(selection.read_text()) if x.get("error_class") == "refused")
+        except (ValueError, KeyError, TypeError):
+            pass
+    (Path(run["dir"]) / "refusals.json").write_text(json.dumps(sorted(providers)) + "\n")
+
+
+def refusal_message(member: str, stage: str, refused) -> str:
+    who = ", ".join(PROVIDER_NAMES.get(p, p) for p in sorted(refused)) or "provider not identified"
+    return (f"{NAMES[member]}'s {stage} was refused by the provider safety filter ({who}) and no other authorized "
+            "subscription provider remains for this job. A refusal is not a judgement; resuming would repeat it, so "
+            "nothing was retried. Review the change in a new job with another authorized subscription "
+            "(for example --subscriptions both); this job's provider policy is pinned.")
+
+
+def _first_stage(db, job_id: str, member: str, stage: str, runner, attempt, log=lambda m: None):
+    """Run a judge's FIRST (blind) stage with provider-refusal fallback. Returns (run or None, refused providers).
+
+    A safety-filter refusal produces no conclusion, so the stage moves to a fresh execution (and a fresh bounded
+    delivery) on another authorized subscription provider, as Neutral Nick's draw already does. A provider that
+    refused is never asked again with the same evidence, including on resume. Later stages stay pinned to the model
+    that completed this one."""
+    from .policy import excluding
+    while True:
+        refused = _refused_providers(db, job_id, stage, member)
+        current = runner
+        if refused:
+            current = excluding(runner, refused)
+            if current is None:
+                return None, refused
+            log(f"{NAMES[member]}: {', '.join(PROVIDER_NAMES.get(p, p) for p in sorted(refused))} refused this "
+                "evidence; continuing on another authorized subscription provider")
+        run = attempt(current)
+        if run["status"] == "ok" or run.get("error_class") != "refused":
+            return run, refused
+        _record_refusal(run, current)
+        if _refused_providers(db, job_id, stage, member) <= refused:
+            return run, refused        # the refusing provider is unknown: stop rather than repeat it
+
+
 def ensure_phase_a(db, job_id: str, settings, runners: dict, good_model: str | None = None, log=lambda m: None) -> None:
     """The orchestrator, not Good Nick, initiates Evil and Neutral Nick's independent investigation.
 
@@ -561,10 +622,13 @@ def ensure_phase_a(db, job_id: str, settings, runners: dict, good_model: str | N
         return not runs or (not any(r['status'] == 'ok' for r in runs)
                             and (runs[-1]['status'] in ('running', 'interrupted')
                                  or runs[-1]['error_class'] == 'evidence'))
-    if unfinished(real(db.adversary_runs(job_id, "attack", member="evil"))):
+    attacks = real(db.adversary_runs(job_id, "attack", member="evil"))
+    refused_attack = bool(attacks) and not any(r["status"] == "ok" for r in attacks) and attacks[-1]["error_class"] == "refused"
+    if unfinished(attacks) or refused_attack:
         log("Phase A: Evil Nick's blind attack")
-        r = evil.attack(db, job_id, runners["evil"], settings.evil_timeout, settings)
-        log(f"  -> {r['status']} {r.get('error_class') or ''}")
+        r, refused = _first_stage(db, job_id, "evil", "attack", runners["evil"],
+                                  lambda runner: evil.attack(db, job_id, runner, settings.evil_timeout, settings), log)
+        log(f"  -> {r['status']} {r.get('error_class') or ''}" if r else "  -> " + refusal_message("evil", "attack", refused))
     if not any(x["status"] == "ok" for x in neutral.neutral_runs(db, job_id)):
         log("Phase A: Neutral Nick's draw and blind review")
         try:
@@ -1414,8 +1478,13 @@ def run_independent(db, job_id, settings, runners, *, test_cmd=None, log=lambda 
                 if prior['status'] == 'running':
                     db.execute("UPDATE adversary_runs SET status='interrupted', error_class='interrupted', "
                                "finished_at=? WHERE id=?", (time.time(), prior['id']))
-            run = _execute(db, job, "good", "investigation", prompt, runners["good"], "role", None,
-                           settings.nq_timeout)
+            run, refused = _first_stage(
+                db, job_id, "good", "investigation", runners["good"],
+                lambda runner: _execute(db, job, "good", "investigation", prompt, runner, "role", None, settings.nq_timeout),
+                log)
+            if run is None or run.get("error_class") == "refused":
+                raise NickquisitionError(refusal_message("good", "investigation",
+                                                         _refused_providers(db, job_id, "investigation", "good")))
         if run["status"] != "ok":
             raise NickquisitionError("Good Nick's independent investigation failed: " + str(run.get("error"))
                                     + "; resume the same job with nickquisition run " + job_id)

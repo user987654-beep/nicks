@@ -183,11 +183,27 @@ def candidates(db, s, role):
     return out
 
 
+def excluding(runner, providers):
+    """A fresh, unpinned copy of a RoleRunner that never selects `providers`, or None if no authorized provider
+    remains. Used only for a judge's first stage, before any conclusion exists."""
+    if not isinstance(runner, RoleRunner):
+        return None
+    from copy import copy
+    fresh = copy(runner)
+    fresh.exclude_providers = frozenset(runner.exclude_providers) | frozenset(providers)
+    fresh.pinned, fresh.model, fresh.provider = False, None, None
+    if not [x for x in candidates(fresh.db, fresh.s, fresh.role) if x[0] not in fresh.exclude_providers]:
+        return None
+    return fresh
+
+
 class RoleRunner:
     """Select eligible subscription models for a role, using the existing hardened runners.
 
-    Failed attempts are preserved in sibling directories. Only quota/auth/availability failures
-    permit fallback; no judge conclusion is retried to obtain a preferred vote.
+    Failed attempts are preserved in sibling directories. Only quota/auth/availability failures and a provider
+    safety-filter refusal permit fallback, and only while the runner is not pinned to a judge's investigating model;
+    no judge conclusion is retried to obtain a preferred vote. A refusal produced no conclusion: the refusing
+    provider is skipped for this call (never another of its models) and the next authorized provider is tried.
     """
     def __init__(self, db, settings, role, *, writable=False, text_only_fallback=False, retry_on_resume=False,
                  proposal_scope=None):
@@ -199,6 +215,7 @@ class RoleRunner:
         self.pinned = False
         self.model = None
         self.provider = None
+        self.exclude_providers = frozenset()   # providers that refused this role's current evidence
 
     def version(self):
         return "Council subscription role runner (" + self.role + ")"
@@ -221,7 +238,7 @@ class RoleRunner:
         deadline = time.monotonic() + timeout
         failures = []
         blocked_providers = set()
-        specs = candidates(self.db, self.s, self.role)
+        specs = [x for x in candidates(self.db, self.s, self.role) if x[0] not in self.exclude_providers]
         if self.pinned:
             specs = [x for x in specs if x == (self.provider, self.model)]
         elif self.model:
@@ -305,9 +322,9 @@ class RoleRunner:
             self.provider, self.model = provider, res.model or model
             failures.append(dict(provider=provider, requested_model=model, actual_model=res.model,
                                  ok=res.ok, error_class=res.error_class, error=res.error))
-            if res.ok or res.error_class not in ("quota", "rate_limit", "auth", "unavailable"):
+            if res.ok or res.error_class not in ("quota", "rate_limit", "auth", "unavailable", "refused"):
                 break
-            if res.error_class in ("quota", "rate_limit", "auth"):
+            if res.error_class in ("quota", "rate_limit", "auth", "refused"):
                 blocked_providers.add(provider)
             if not self.retry_on_resume:
                 _record_failure(self.db, provider, model, res.error_class, res.error or "")

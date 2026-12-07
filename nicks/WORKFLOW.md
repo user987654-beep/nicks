@@ -220,6 +220,11 @@ Before running a review:
    A failure during Good's initial investigation can precede every round. Resume that same job with
    `nickquisition run <job>` in its original `NICKS_HOME`; do not use `scale`, rerun development or create
    a replacement candidate. Original requests, accepted receipts and retry allowances remain bound to the job.
+   A provider safety-filter refusal of Good's investigation or Evil's blind attack is not a judgement: the engine
+   restarts that first stage on another authorized subscription provider in a fresh delivery and never sends the
+   evidence to the refusing provider again. If no other provider is authorized for the job, it stops and says so;
+   do not resume it. Review the change in a new job with another authorized subscription. Never reword evidence
+   to pass a filter.
    For ordinary inline jobs, read the **whole** EVIDENCE file. It is exactly what Evil and Neutral Nick receive. Write your deliberation
    (any format):
    - answer Evil Nick's challenge and Neutral Nick's review on evidence;

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "council-of-nicks"
-version = "0.4.1"
+version = "0.4.2"
 description = "Host-independent Council development and review with Python-orchestrated subscription and free models."
 readme = "README.md"
 requires-python = ">=3.10"

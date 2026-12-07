@@ -777,6 +777,18 @@ def transport(prompt, job, member, stage, runner, provider, model, out, timeout)
                           error='INCOMPLETE evidence packaging: ' + str(exc)[:500])
 
 
+def delivery_store(job_id, member, stage, provider, model, runner=None):
+    """Directory of one judge's bounded delivery. A runner that excludes refusing providers gets its own fresh
+    delivery (identity, receipts and notes start empty); the refused delivery stays untouched. Without exclusions the
+    historical key is unchanged, so interrupted deliveries resume in place."""
+    from .review import job_dir
+    key = stage + ':' + provider + ':' + str(model)
+    excluded = sorted(getattr(runner, 'exclude_providers', ()) or ())
+    if excluded:
+        key += ':exclude=' + ','.join(excluded)
+    return job_dir(job_id) / 'bounded-investigations' / member / digest(key.encode())[:16]
+
+
 def _transport(prompt, job, member, stage, runner, provider, model, out, timeout):
     """Bound oversized blind investigations/challenges too, without sharing other members' notes."""
     from .evidence_bundle import create_bundle, manifest_hash, load_bundle
@@ -833,8 +845,7 @@ def _transport(prompt, job, member, stage, runner, provider, model, out, timeout
             inline_text += (f"--- {e['label']} (exact original; sha256 {digest(raw)}; encoding base64; {len(raw)} bytes) ---\n"
                             + base64.b64encode(raw).decode('ascii') + '\n\n')
     inline_prompt = prompt + (('\n\nMANDATORY ORIGINAL SOURCE CONTEXT (classified and lossless):\n' + inline_text) if inline_text else '')
-    scope = digest((stage + ':' + provider + ':' + str(model)).encode())[:16]
-    store = job_dir(job['id']) / 'bounded-investigations' / member / scope
+    store = delivery_store(job['id'], member, stage, provider, model, runner)
     if (fits_execution_budget(inline_prompt)
             and not has_archive and not (store / 'bundle' / 'manifest.json').exists()):
         return invoke_existing(runner, provider, model, inline_prompt, snap, out, timeout, bounded=True)
