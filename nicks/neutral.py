@@ -279,7 +279,8 @@ def build_neutral_prompt(job: dict, settings) -> tuple[str, list[str]]:
     if omitted:
         parts.append("Omitted from this listing: " + ", ".join(omitted))
     from .context import for_job, render
-    pkg = for_job(job["snapshot"], diff, settings.review_context_bytes, settings.review_context_file_bytes)
+    pkg = for_job(job["snapshot"], diff, settings.review_context_bytes, settings.review_context_file_bytes,
+                  exclude=settings.review_context_exclude)
     files = "\n\n".join(parts) or "(no changed text files)"
     ctx_probe = render(pkg, snap, "x" * 16)
     b = _boundary(diff, brief, files, ctx_probe)

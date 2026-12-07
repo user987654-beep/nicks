@@ -458,7 +458,8 @@ def _review(db, settings, plan, cycle, wt, log, *, frozen=None):
         brief = rework.brief(c) + '\nFrozen requirements:\n' + json.dumps(frozen, ensure_ascii=False)
         prompt = build_prompt(snap, Path(snap['diff_path']).read_text(), brief,
                               inline_limit=settings.council_inline_bytes,
-                              context_bytes=settings.review_context_bytes, context_file_bytes=settings.review_context_file_bytes)
+                              context_bytes=settings.review_context_bytes, context_file_bytes=settings.review_context_file_bytes,
+                              context_exclude=settings.review_context_exclude)
         from .evidence_delivery import budget
         budget(prompt)
         create_job(db, snap, prompt, settings, {'brief': brief, 'slot_kinds': kinds, 'strict_composition': True,

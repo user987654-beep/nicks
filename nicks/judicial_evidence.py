@@ -100,13 +100,16 @@ def round_entries(db, job, rnd):
         # judge even when the common package exceeds the inline request limit.
         entries.append({'label':parts[9][1], 'data':parts[9][3].encode(), 'required':True})
     gates=json.loads(rnd['gates'] or '{}')
+    from .nickquisition import _bounded
     for side in ('head_runs','base_runs'):
         for i, run in enumerate(gates.get(side, [])):
             if run.get('output_path'):
                 raw=Path(run['output_path']).read_bytes()
                 if delivery.digest(raw)!=run['output_sha256'] or len(raw)!=run['output_bytes']:
                     raise ValueError('original complete test output changed or missing')
-                entries.append({'label':f'Complete verification output {side} {i+1}', 'data':raw})
+                # Bounded rounds show head and tail inline; the complete log stays requestable, not mandatory.
+                entries.append({'label':f'Complete verification output {side} {i+1}', 'data':raw,
+                                'required': not _bounded(gates)})
     entries.append({'label':'Archived complete original evidence rendering (redundant view, requestable)',
                     'data':text.encode(), 'required':False})
     return entries

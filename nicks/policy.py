@@ -45,7 +45,7 @@ def validate(s):
     for role, spec in s.council_subscription.items():
         if not isinstance(spec, dict) or spec.get("provider") not in ("codex", "claude") or not isinstance(spec.get("model"), str):
             raise ValueError("invalid subscription worker " + str(role))
-    for name in ("council_composition", "dev_workers", "dev_plan_critic_models", "neutral_openai_models", "neutral_anthropic_models"):
+    for name in ("council_composition", "dev_workers", "dev_plan_critic_models", "neutral_openai_models", "neutral_anthropic_models", "review_context_exclude"):
         val = getattr(s, name)
         if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
             raise ValueError(name + " must be a string list")

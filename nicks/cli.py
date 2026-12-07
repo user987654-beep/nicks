@@ -267,7 +267,8 @@ def cmd_review(args, settings=None, metadata=None, development=False) -> int:
           f"({snap['base_ref']}@{(snap['base_sha'] or '')[:10]} .. {snap['head_ref']})", file=sys.stderr)
     prompt = build_prompt(snap, Path(snap["diff_path"]).read_text(encoding="utf-8"), args.brief,
                           inline_limit=settings.council_inline_bytes, context_bytes=settings.review_context_bytes,
-                          context_file_bytes=settings.review_context_file_bytes)
+                          context_file_bytes=settings.review_context_file_bytes,
+                          context_exclude=settings.review_context_exclude)
     # The optional tool-less context index can exceed Codex's input limit on
     # large repositories. Native Codex reviewers already have the entire frozen
     # snapshot: use that existing path, without truncating the diff or brief.

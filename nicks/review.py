@@ -95,7 +95,7 @@ def _changed_files_section(snap: dict, limit: int, boundary: str) -> str:
 
 
 def build_prompt(snap: dict, diff_text: str, brief: str | None, inline_limit: int = 0,
-                 context_bytes: int = 80_000, context_file_bytes: int = 40_000) -> str:
+                 context_bytes: int = 80_000, context_file_bytes: int = 40_000, context_exclude=()) -> str:
     """inline_limit > 0 (tool-less workers in the Council) inlines the changed files AND the deterministic package
     of related unchanged files (nicks/context.py); every worker gets the identical prompt."""
     if snap["head_kind"] == "worktree":
@@ -113,7 +113,7 @@ def build_prompt(snap: dict, diff_text: str, brief: str | None, inline_limit: in
     if inline_limit:
         from .context import for_job, render
         files = _changed_files_section(snap, inline_limit, boundary)
-        pkg = for_job(snap, diff_text, context_bytes, context_file_bytes)
+        pkg = for_job(snap, diff_text, context_bytes, context_file_bytes, exclude=context_exclude)
         files += render(pkg, Path(snap.get("snapshot_dir") or ""), boundary)
         material = (", the full text of the changed files" +
                     (" and related unchanged files selected by the engine" if pkg["included"] else ""))

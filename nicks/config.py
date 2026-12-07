@@ -96,6 +96,9 @@ class Settings:
     # Related UNCHANGED files packaged for reviewers without file tools (nicks/context.py): total and per file.
     review_context_bytes: int = 80_000
     review_context_file_bytes: int = 40_000
+    # Path globs (fnmatch, '*' also matches '/', '[...]' is a character class) of snapshot files never considered
+    # as related context, e.g. ['docs/evidence/**'].
+    review_context_exclude: list = field(default_factory=list)
     # External free providers via OpenCode, e.g. {"openrouter": {"key_file": "...", "env": ["OPENROUTER_API_KEY"],
     # "policy": "zero-priced"}}; see `nicks providers`.
     free_providers: dict = field(default_factory=dict)

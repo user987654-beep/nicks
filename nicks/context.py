@@ -22,6 +22,7 @@ name with the reason. The snapshot's secret filtering applies unchanged (exclude
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from pathlib import Path
@@ -31,11 +32,23 @@ GENERIC = {"__init__", "index", "main", "setup", "conftest", "readme", "license"
            "tests", "init", "mod", "lib", "src", "app", "package", "config", "settings"}
 TEST_NAME = re.compile(r"(^|/)(tests?/|test_[^/]*$|[^/]*_test\.[^/]+$|[^/]*\.(spec|test)\.[^/]+$)")
 SCAN_LIMIT = 256_000      # bytes read from a candidate when looking for references
+SOURCE_EXTENSIONS = frozenset({
+    ".py", ".pyi", ".js", ".mjs", ".cjs", ".mts", ".cts", ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".astro",
+    ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".m", ".mm", ".java", ".kt", ".kts",
+    ".groovy", ".scala", ".clj", ".cljs", ".rb", ".php", ".cs", ".fs", ".fsx", ".vb", ".swift", ".dart", ".lua",
+    ".pl", ".pm", ".sh", ".bash", ".zsh", ".ps1", ".ex", ".exs", ".erl", ".hrl", ".hs", ".ml", ".mli", ".jl",
+    ".r", ".zig", ".nim", ".sol",
+})
+OMITTED_SHOWN = 300
 
 
 def _text(p: Path, limit: int | None = None) -> str | None:
     try:
-        data = p.read_bytes() if limit is None else p.open("rb").read(limit)
+        if limit is None:
+            data = p.read_bytes()
+        else:
+            with p.open("rb") as fh:  # closed explicitly: a leaked handle per file floods test output
+                data = fh.read(limit)
     except OSError:
         return None
     if b"\0" in data[:8192]:
@@ -49,10 +62,13 @@ def _stem(rel: str) -> str:
 
 
 def _module_keys(rel: str) -> set[str]:
-    """Names by which other code may refer to `rel`: its stem, and its path without extension (a/b/c, a.b.c)."""
+    """Names by which other code may refer to `rel`: its stem (source files only), and its path without extension
+    (a/b/c, a.b.c)."""
     stem = _stem(rel)
+    name = rel.rsplit("/", 1)[-1]
+    is_source = "." in name and not name.startswith(".") and "." + name.rsplit(".", 1)[1].lower() in SOURCE_EXTENSIONS
     keys = set()
-    if len(stem) >= 3 and stem.lower() not in GENERIC:
+    if is_source and len(stem) >= 3 and stem.lower() not in GENERIC:
         keys.add(stem)
     noext = rel.rsplit(".", 1)[0] if "." in rel.rsplit("/", 1)[-1] else rel
     if "/" in noext:
@@ -83,11 +99,14 @@ def _mentions(text: str, keys: set[str], refs: set[str]) -> bool:
     return any((k in refs) if "/" not in k and "." not in k else (k in text) for k in keys)
 
 
-def package(snapshot_dir: Path, changed: list[str], diff_text: str, budget: int, per_file: int) -> dict:
+def package(snapshot_dir: Path, changed: list[str], diff_text: str, budget: int, per_file: int,
+            exclude: list[str] | tuple[str, ...] = ()) -> dict:
     root = Path(snapshot_dir)
     changed_set = set(changed)
     files = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and not p.is_symlink())
-    candidates = [f for f in files if f not in changed_set]
+    kept = [f for f in files if f in changed_set or not any(fnmatch.fnmatchcase(f, pat) for pat in exclude)]
+    excluded = len(files) - len(kept)
+    candidates = [f for f in kept if f not in changed_set]
     changed_text = diff_text + "\n" + "\n".join(t for t in (_text(root / c) for c in changed if (root / c).is_file()) if t)
     changed_refs = _refs(changed_text)
     changed_keys = set().union(*[_module_keys(c) for c in changed]) if changed else set()
@@ -134,7 +153,22 @@ def package(snapshot_dir: Path, changed: list[str], diff_text: str, budget: int,
     shown = {i["path"] for i in included} | {o["path"] for o in omitted}
     others = [f for f in candidates if f not in shown]
     return {"rules": "context.py tiers 1-4", "budget": budget, "per_file": per_file, "used": used,
-            "included": included, "omitted": omitted, "others": others}
+            "included": included, "omitted": omitted, "others": others,
+            "exclude": list(exclude), "excluded": excluded}
+
+
+def omitted_line(omitted: list[dict]) -> str:
+    """The 'Related but not included' line: the first OMITTED_SHOWN entries, then a count per cause."""
+    line = "Related but not included: " + "; ".join(
+        f"{o['path']} ({o['reason']})" for o in omitted[:OMITTED_SHOWN])
+    if len(omitted) > OMITTED_SHOWN:
+        causes = {}
+        for entry in omitted[OMITTED_SHOWN:]:
+            cause = entry["reason"].rsplit("; ", 1)[-1]
+            causes[cause] = causes.get(cause, 0) + 1
+        summary = ", ".join(f"{count} {cause}" for cause, count in causes.items())
+        line += f"; and {len(omitted) - OMITTED_SHOWN} more not listed ({summary})"
+    return line
 
 
 def render(pkg: dict, root: Path, boundary: str) -> str:
@@ -145,7 +179,7 @@ def render(pkg: dict, root: Path, boundary: str) -> str:
     parts = [f"--- {i['path']} ({i['reason']}) ---\n{(Path(root) / i['path']).read_text(encoding='utf-8', errors='replace')}"
              for i in pkg["included"]]
     if pkg["omitted"]:
-        parts.append("Related but not included: " + "; ".join(f"{o['path']} ({o['reason']})" for o in pkg["omitted"]))
+        parts.append(omitted_line(pkg["omitted"]))
     body = "\n\n".join(parts)
     tail = (f"\nOther files in the snapshot (names only, not provided): {', '.join(pkg['others'][:300])}\n"
             if pkg["others"] else "")
@@ -153,7 +187,7 @@ def render(pkg: dict, root: Path, boundary: str) -> str:
             f"{body}\n=== RELATED UNCHANGED FILES {boundary} END ===\n{tail}")
 
 
-def for_job(snapshot: dict, diff_text: str, budget: int, per_file: int) -> dict:
+def for_job(snapshot: dict, diff_text: str, budget: int, per_file: int, exclude: list[str] | tuple[str, ...] = ()) -> dict:
     """The job's context selection, computed once and stored next to the snapshot (job_dir/context.json), so the
     Council prompt, Neutral Nick's prompt and the Nickquisition evidence all use the identical selection."""
     snap_dir = Path(snapshot.get("snapshot_dir") or "")
@@ -162,7 +196,7 @@ def for_job(snapshot: dict, diff_text: str, budget: int, per_file: int) -> dict:
         return json.loads(store.read_text())
     if not snap_dir.is_dir():
         return {"included": [], "omitted": [], "others": [], "used": 0}
-    pkg = package(snap_dir, list(snapshot.get("changed_files", [])), diff_text, budget, per_file)
+    pkg = package(snap_dir, list(snapshot.get("changed_files", [])), diff_text, budget, per_file, exclude=exclude)
     try:
         store.write_text(json.dumps(pkg, indent=2))
     except OSError:

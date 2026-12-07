@@ -259,13 +259,32 @@ def _read(p) -> str:
     return Path(p).read_bytes().decode("utf-8") if p and Path(p).exists() else ""
 
 
-def _gate_output(run):
+# Rounds opened with this marker in their stored gates render bounded test output and a capped omitted-context
+# line. Rounds without it are rebuilt exactly as they were frozen (ballot recovery compares bytes).
+EVIDENCE_RENDERING = 'bounded-1'
+GATE_HEAD_CHARS = 4_000
+GATE_TAIL_CHARS = 16_000
+
+
+def _bounded(gates: dict) -> bool:
+    return gates.get('rendering') == EVIDENCE_RENDERING
+
+
+def _gate_output(run, bounded: bool = False):
     if not run.get('output_path'):
         return run['output_tail']  # Historical jobs retained only the tail.
     data = Path(run['output_path']).read_bytes()
     if sha256_bytes(data) != run['output_sha256']:
         raise NickquisitionError('verification output changed before evidence freezing')
-    return data.decode('utf-8', errors='replace')
+    text = data.decode('utf-8', errors='replace')
+    if not bounded or len(text) <= GATE_HEAD_CHARS + GATE_TAIL_CHARS:
+        return text
+    hidden = text[GATE_HEAD_CHARS:-GATE_TAIL_CHARS]
+    return (text[:GATE_HEAD_CHARS] +
+            f"\n[... {len(hidden)} characters ({len(hidden.encode('utf-8'))} bytes) of this run's output are not shown "
+            f"here. The complete output ({len(data)} bytes, sha256 {run['output_sha256']}) is retained by the "
+            f"orchestrator and is a requestable document of this round's evidence bundle ...]\n" +
+            text[-GATE_TAIL_CHARS:])
 
 
 def _neutral_phase_a(db, job_id: str) -> str:
@@ -310,12 +329,14 @@ def build_evidence(db, job: dict, artifact: str, gates: dict, round_: int, *, bo
     snap = Path(job["snapshot"]["snapshot_dir"])
     delta = bool(job.get('params', {}).get('rework'))
     files = '' if delta else rendered_sources(job['snapshot'])
-    from .context import for_job
+    from .context import for_job, omitted_line
+    bounded = _bounded(gates)
     ctx = {"included": []} if delta else for_job(job["snapshot"], diff, 80_000, 40_000)          # the job's stored selection (context.json)
     related = [f"--- {i['path']} ({i['reason']}) ---\n{(snap / i['path']).read_text(encoding='utf-8', errors='replace')}"
                for i in ctx["included"] if (snap / i["path"]).is_file()]
     if ctx.get("omitted"):
-        related.append("Related but not included: " + "; ".join(f"{o['path']} ({o['reason']})" for o in ctx["omitted"]))
+        related.append(omitted_line(ctx["omitted"]) if bounded else
+                       "Related but not included: " + "; ".join(f"{o['path']} ({o['reason']})" for o in ctx["omitted"]))
     if job.get('params', {}).get('rework'):
         from .rework import packet, source_context
         brief += '\n' + packet(job)
@@ -335,8 +356,9 @@ def build_evidence(db, job: dict, artifact: str, gates: dict, round_: int, *, bo
         "attack": _read(Path(attack["dir"]) / "response.txt") if attack else "(Evil Nick's blind attack is missing)",
         "challenge": _read(Path(challenge["dir"]) / "response.txt") if challenge else "(Evil Nick's challenge is missing)",
         "neutral": _read(Path(nruns[-1]["dir"]) / "response.txt") if nruns else neutral_unavailable(db, job["id"]),
-        "gates": json.dumps({k: v for k, v in gates.items() if k not in ("head_runs", "base_runs")}, indent=2) + "\n\n" +
-                 "\n".join(f"[{side} run {i + 1}] exit {r['exit_code']}\n{_gate_output(r)}"
+        "gates": json.dumps({k: v for k, v in gates.items() if k not in ("head_runs", "base_runs", "rendering")},
+                            indent=2) + "\n\n" +
+                 "\n".join(f"[{side} run {i + 1}] exit {r['exit_code']}\n{_gate_output(r, bounded)}"
                            for side in ("head", "base") for i, r in enumerate(gates.get(f"{side}_runs", []))),
     }
     if exception.exists():
@@ -596,6 +618,7 @@ def open_round(db, job_id: str, *, test_cmd: str | None = None, new_round: bool 
         rdir.mkdir(parents=True, exist_ok=True)
         artifact, detail = artifact_identity(job)
         gates = run_gates(job, test_cmd, rdir, gate_timeout)
+        gates['rendering'] = EVIDENCE_RENDERING
         evidence = build_evidence(db, job, artifact, gates, round_)
         ep = rdir / "evidence.md"
         ep.write_text(evidence, encoding="utf-8")

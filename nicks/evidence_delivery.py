@@ -797,7 +797,8 @@ def _transport(prompt, job, member, stage, runner, provider, model, out, timeout
             from .patchworker import source_context
             prompt += source_context(Path(job['snapshot']['snapshot_dir']),
                                      budget=runner.s.dev_critic_context_bytes,
-                                     per_file=runner.s.dev_critic_file_bytes)
+                                     per_file=runner.s.dev_critic_file_bytes,
+                                     exclude=getattr(runner.s, 'review_context_exclude', ()) or ())
     snap = Path(job['snapshot']['snapshot_dir'])
     inline_sources = []
     # Existing prompt construction may already include the complete changed source
