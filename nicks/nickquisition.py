@@ -1486,7 +1486,10 @@ def run_independent(db, job_id, settings, runners, *, test_cmd=None, log=lambda 
                 raise NickquisitionError(refusal_message("good", "investigation",
                                                          _refused_providers(db, job_id, "investigation", "good")))
         if run["status"] != "ok":
-            raise NickquisitionError("Good Nick's independent investigation failed: " + str(run.get("error"))
+            error = str(run.get('error'))
+            if 'BLOCKED (' in error:
+                raise NickquisitionError("Good Nick's independent investigation failed: " + error)
+            raise NickquisitionError("Good Nick's independent investigation failed: " + error
                                     + "; resume the same job with nickquisition run " + job_id)
         if not db.latest_decision(job_id, "good", "provisional"):
             # This is a provisional assessment, not a ballot; its decision label is deliberately non-final.

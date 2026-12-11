@@ -220,6 +220,10 @@ Before running a review:
    A failure during Good's initial investigation can precede every round. Resume that same job with
    `nickquisition run <job>` in its original `NICKS_HOME`; do not use `scale`, rerun development or create
    a replacement candidate. Original requests, accepted receipts and retry allowances remain bound to the job.
+   A `BLOCKED (...)` delivery message means resume cannot progress. For `recoverable`, only after explicit user
+   authorization run the printed `nickquisition recover-completion` command, then `nickquisition run`; never
+   authorize in an automatic loop. Exhausted, ineligible and uncertain states stay incomplete. Ballots are never
+   recovered this way.
    A provider safety-filter refusal of Good's investigation or Evil's blind attack is not a judgement: the engine
    restarts that first stage on another authorized subscription provider in a fresh delivery and never sends the
    evidence to the refusing provider again. If no other provider is authorized for the job, it stops and says so;
@@ -251,6 +255,8 @@ Before running a review:
       response. Original bytes, failure records and the reservation are retained; accepted receipts and ballots
       are unchanged. Exhaustion stops explicitly. Evidence integrity failures, uncertain interrupted inference,
       actual final submissions and substantive rejections are never retried by this page-response allowance.
+    - Completion-phase envelope defects are covered only by the explicit, single-use `recover-completion` grant,
+      never by the page acknowledgment allowance.
     - `--retry-failed` remains the explicit recovery of failed *executions*, when authorized; it cannot fabricate
       acknowledgment or renew an exhausted automatic acknowledgment allowance.
     - After explicit user authorization to recover a specific protocol failure, `nickquisition retry-page JOB

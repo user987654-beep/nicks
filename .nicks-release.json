@@ -46,11 +46,11 @@
     },
     "nicks/WORKFLOW.md": {
       "mode": "100644",
-      "sha256": "e6187585083c6c4d1ed1f52289c4f0f88cb66230c6ae62815212f7fb9e423a36"
+      "sha256": "ca409bb3f6924cc7de871e62eeb2bd2e2f16db194d0b70370006d29010ca02dd"
     },
     "nicks/__init__.py": {
       "mode": "100644",
-      "sha256": "03dc87fa58e2ea366537d2620df90a7717ade908b30d6a2aac2ac4786059cbbb"
+      "sha256": "2700d122a071db06de87299306fc13cb003cee517ff80f5e07750d337a0002d7"
     },
     "nicks/__main__.py": {
       "mode": "100644",
@@ -82,11 +82,15 @@
     },
     "nicks/cli.py": {
       "mode": "100644",
-      "sha256": "11e3ca2ef74a2582fe6b18125e88fd014f31ed779bf8f3a90891cf33215dfc7a"
+      "sha256": "d244db8f53697f527510de328ae87329d70198bb626c955923e955a00c7d15c4"
     },
     "nicks/competing.py": {
       "mode": "100644",
       "sha256": "b757c13c07d6c83b71a636245abfe657e46a7bb1034043567d091977316bf31c"
+    },
+    "nicks/completion_recovery.py": {
+      "mode": "100644",
+      "sha256": "1a3f3475488a4928c9f6e91bb8506bb007b30c30a2f7ca055f29c90273c3e6e2"
     },
     "nicks/config.py": {
       "mode": "100644",
@@ -126,7 +130,7 @@
     },
     "nicks/evidence_delivery.py": {
       "mode": "100644",
-      "sha256": "42248fdbf2dc86fd4b34237c78aa5da548a8750ba22028400cb375ba6121fe42"
+      "sha256": "724b95c14deb234e9a1bab7647206a736471cb3eb6d8d0054677a9ff5f492346"
     },
     "nicks/evidence_recovery.py": {
       "mode": "100644",
@@ -174,7 +178,7 @@
     },
     "nicks/nickquisition.py": {
       "mode": "100644",
-      "sha256": "602772644a2d2caec4f4dfa6eabae4b86a97d3ef66d8cbdd6b474d55f535294a"
+      "sha256": "7efe1d5c0f4aa5ccf208364e20d9740210567a9a53ffd202cc6d11a2afdc4ea2"
     },
     "nicks/nq_live.py": {
       "mode": "100644",
@@ -270,7 +274,7 @@
     },
     "pyproject.toml": {
       "mode": "100644",
-      "sha256": "8bb6d26622624b42f7b444cbceaa3342d8b659a6fb8fe59dee15d2a4a6ed96fd"
+      "sha256": "c775f54025c01a15d2ee662b5fea6b1e73ad42b22d5bd7d98a131bd1bba91b22"
     },
     "skill/codex-nicks/SKILL.md": {
       "mode": "100644",
@@ -290,5 +294,5 @@
     }
   },
   "schema": 1,
-  "version": "v0.4.2"
+  "version": "v0.4.3"
 }

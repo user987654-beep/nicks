@@ -26,9 +26,19 @@ class DeliveryError(ValueError):
 
 
 class InvocationError(DeliveryError):
-    def __init__(self, result):
+    def __init__(self, result, *, kind=None):
         self.result = result
+        self.kind = kind
         super().__init__(f'{result.error_class}: {result.error}')
+
+
+class Blocked(DeliveryError):
+    def __init__(self, state, detail, *, action=''):
+        if state not in {'recoverable', 'exhausted', 'ineligible', 'uncertain'}:
+            raise ValueError('invalid blocked state')
+        self.state, self.detail, self.action = state, detail, action
+        super().__init__(f'BLOCKED ({state}): {detail}. ' +
+                         (f'Resume alone cannot make progress. Next: {action}' if action else 'Resume cannot make progress.'))
 
 
 def digest(data):
@@ -37,6 +47,42 @@ def digest(data):
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()
+
+
+def step_reference(store, directory, scope):
+    if isinstance(scope, dict) and scope.get('job_id') != 'standalone':
+        try:
+            from .review import job_dir
+            root = job_dir(scope['job_id'])
+            return str(Path(directory).resolve().relative_to(root.resolve()))
+        except (KeyError, ValueError, OSError):
+            pass
+    return str(Path(directory).resolve())
+
+
+# Persisted bytes that are corrupt, truncated, wrongly shaped or pathologically nested.
+_CORRUPT = (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError)
+# Deterministic validation failures of persisted bytes (I/O errors excluded: they may be transient).
+_INTEGRITY = (ValueError, KeyError, TypeError, AttributeError, RecursionError)
+
+
+def _transient(exc):
+    """True when an I/O error (possibly wrapped, e.g. as EvidenceError) caused exc: retrying may help."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, OSError):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _blocked(store, scope, directory, state, detail, *, category=None, action=''):
+    save(Path(store) / 'blocked.json', {'version': 1, 'state': state, 'category': category,
+          'member': scope.get('member'), 'stage': scope.get('stage'),
+          'failed_step': step_reference(store, directory, scope) if directory is not None else None,
+          'detail': detail, 'action': action, 'recorded_at': time.time()})
+    raise Blocked(state, detail, action=action)
 
 
 def save(path, value):
@@ -416,6 +462,7 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
     """
     from .evidence_bundle import load_bundle, read_page
     from .evil import EvilResult
+    from . import completion_recovery
     store, bundle_dir = Path(store), Path(bundle_dir)
     store.mkdir(parents=True, exist_ok=True)
     output = Path(output or store)
@@ -441,11 +488,30 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
         receipts = []
         for directory in sorted((store / 'steps').glob('*')):
             if (directory / 'receipt.json').exists():
-                receipts.append((directory, json.loads((directory / 'receipt.json').read_text())))
+                try:
+                    receipt = json.loads((directory / 'receipt.json').read_bytes())
+                    if not isinstance(receipt, dict) or not isinstance(receipt.get('kind'), str):
+                        raise ValueError('receipt is not an object with a kind')
+                except _INTEGRITY as exc:
+                    if _transient(exc):
+                        raise
+                    _blocked(store, scope, directory, 'ineligible',
+                             'accepted evidence receipt is unreadable or malformed (' + str(exc)[:200]
+                             + '); no inference; the original evidence is preserved')
+                receipts.append((directory, receipt))
         if receipts and not pinned:
             raise DeliveryError('accepted receipts lack identity')
         cp = store / 'complete.json'
-        completed = json.loads(cp.read_bytes()) if cp.exists() else None
+        try:
+            completed = json.loads(cp.read_bytes()) if cp.exists() else None
+            if completed is not None and not isinstance(completed, dict):
+                raise ValueError('completion record is not an object')
+        except _INTEGRITY as exc:
+            if _transient(exc):
+                raise
+            _blocked(store, scope, None, 'ineligible',
+                     'completion record is unreadable or malformed (' + str(exc)[:200]
+                     + '); no inference; the original evidence is preserved')
         # Completed historical deliveries remain read-only. Incomplete deliveries
         # acquire only an additive, purpose-bound view; original receipts survive.
         use_view = (bool(completed.get('view')) if completed else
@@ -455,7 +521,36 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
         view = task_evidence(bundle_dir, manifest, store, task, create=not completed) if use_view else None
         active = view[1] if view else manifest
         source = view[0] if view else bundle_dir
-        notes, seen, revisits, pending, final = _replay(bundle_dir, manifest, bundle_hash, scope, pinned, receipts, view=view)
+        grant_path = store / completion_recovery.GRANT
+        if grant_path.exists():
+            try:
+                replay_grant = completion_recovery.load_grant(store)
+            except DeliveryError:
+                _blocked(store, scope, None, 'ineligible',
+                         'completion recovery grant is unreadable or malformed; no inference; the allowance cannot be renewed')
+            grant_issue = completion_recovery.grant_problem(replay_grant)
+            if grant_issue:
+                _blocked(store, scope, None, 'ineligible', grant_issue)
+            try:
+                notes, seen, revisits, pending, final = _replay(bundle_dir, manifest, bundle_hash, scope, pinned, receipts, view=view)
+            except Blocked:
+                raise
+            except _CORRUPT:
+                _blocked(store, scope, store / replay_grant['failed_step'], 'ineligible',
+                         'completion recovery failed execution no longer validates; no inference; the allowance cannot be renewed')
+        else:
+            try:
+                notes, seen, revisits, pending, final = _replay(bundle_dir, manifest, bundle_hash, scope, pinned, receipts, view=view)
+            except Blocked:
+                raise
+            except _INTEGRITY as exc:
+                if _transient(exc):
+                    raise
+                # Persisted accepted evidence no longer validates. Resuming re-reads the same bytes,
+                # so it can never make progress; report it as a terminal block (no inference).
+                _blocked(store, scope, receipts[-1][0] if receipts else None, 'ineligible',
+                         'accepted evidence no longer validates (' + str(exc)[:200] + '); no inference; '
+                         'the original evidence is preserved')
         needed = required_pages(active)
         display_purpose, display_contract = (execution_task(purpose, scope), '') if view else (purpose, task_contract)
         if not needed and not manifest['documents']:
@@ -468,16 +563,29 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
             # A crash after accepting the final step can safely reconstruct completion.
             pass
 
-        def call(prompt, kind, page=None, span=None):
+        def call(prompt, kind, page=None, span=None, execution_dir=None):
             nonlocal pinned, tokens_in, tokens_out
             from .request_context import check, RUNNER_RESERVE
             check(prompt, pending_metadata=RUNNER_RESERVE)
             if deadline is not None and time.monotonic() >= deadline:
                 raise DeliveryError('delivery time budget exhausted; acknowledged progress is resumable')
             # Never overwrite abandoned or accepted executions when resuming.
-            n = max([int(p.name) for p in (store / 'steps').glob('*') if p.name.isdigit()] or [0]) + 1
+            n = (execution_dir if execution_dir is not None else
+                 max([int(p.name) for p in (store / 'steps').glob('*') if p.name.isdigit()] or [0]) + 1)
             directory = store / 'steps' / f'{n:06d}'
-            directory.mkdir(parents=True)
+            try:
+                directory.mkdir(parents=execution_dir is None)
+            except FileExistsError:
+                if execution_dir is None:
+                    raise
+                _blocked(store, scope, directory, 'uncertain',
+                         'completion recovery execution was already dispatched; its result is uncertain; no duplicate inference')
+            if execution_dir is not None:
+                try:
+                    completion_recovery.fsync_dir(store / 'steps')
+                except OSError:
+                    _blocked(store, scope, directory, 'uncertain',
+                             'completion recovery dispatch claim could not be made durable; no inference; the recovery allowance is spent')
             (directory / 'prompt.txt').write_bytes(prompt.encode('utf-8'))
             save(directory / 'request.json', {'kind': kind, 'page': page, 'sequence': len(receipts)+1,
                                              'prompt_sha256': digest(prompt.encode('utf-8'))})
@@ -487,7 +595,7 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
             tokens_in += res.tokens_in
             tokens_out += res.tokens_out
             if not res.ok:
-                raise InvocationError(res)
+                raise InvocationError(res, kind=kind)
             if not res.model:
                 raise DeliveryError('bounded delivery requires actual model attribution')
             provider = identity() if identity else None
@@ -546,20 +654,27 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                           and all(json.loads((d / 'request.json').read_text()).get(k) == request[k]
                                   for k in ('kind', 'page', 'sequence'))]
             directory = candidates[-1] if candidates else None
+            def page_action(directory):
+                if (scope['job_id'] != 'standalone'
+                        and re.fullmatch(r'nq[0-9]+-(vote|deliberation)', scope['stage'])):
+                    return (f'with explicit user authorization run nicks nickquisition retry-page {scope["job_id"]} '
+                            f'--failed-step {step_reference(store, directory, scope)} --reason "<authorization>", '
+                            f'then nicks nickquisition run {scope["job_id"]}')
+                return ''
             if directory and (directory / 'pending-step.json').exists():
                 directory, step, response = recover_pending(directory, 'page', page)
             else:
                 if directory:
                     result = directory / 'invocation.json'
                     if not result.exists() or json.loads(result.read_text())['ok']:
-                        raise DeliveryError('interrupted page execution lacks a recoverable result; no duplicate inference')
+                        _blocked(store, scope, directory, 'uncertain', 'interrupted page execution lacks a recoverable result; no duplicate inference')
                     retry = store / 'ack-retry.json'
                     if retry.exists() and json.loads(retry.read_text()).get('sequence') == request['sequence']:
-                        raise DeliveryError('automatic acknowledgment retry allowance exhausted after failed invocation')
+                        _blocked(store, scope, directory, 'exhausted', 'automatic acknowledgment retry allowance exhausted after failed invocation')
                     for reservation in (store / 'page-retry-grants').glob('*.used.json'):
                         used = json.loads(reservation.read_text())
                         if all(used.get(k) == request[k] for k in ('kind', 'page', 'sequence')):
-                            raise DeliveryError('explicit page retry allowance exhausted after failed invocation')
+                            _blocked(store, scope, directory, 'exhausted', 'explicit page retry allowance exhausted after failed invocation')
                 directory, step, response = call(prompt, 'page', page, span)
             while True:
                 try:
@@ -568,8 +683,8 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                         raise DeliveryError('judge notes exceed bounded transport; nothing was silently truncated')
                     if ack.get('ack') != page or ack.get('manifest') != bundle_hash:
                         raise DeliveryError('judge did not acknowledge the exact evidence page')
-                except DeliveryError as exc:
-                    reason = str(exc)
+                except (DeliveryError, RecursionError) as exc:
+                    reason = 'malformed page response (nesting too deep)' if isinstance(exc, RecursionError) else str(exc)
                 else:
                     return directory, step, response
                 failure = {'reason': reason,
@@ -578,7 +693,12 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                 retry = store / 'ack-retry.json'
                 if retry.exists():
                     from .evidence_recovery import granted_retry
-                    retry = granted_retry(store, directory, step, scope)
+                    try:
+                        retry = granted_retry(store, directory, step, scope)
+                    except DeliveryError as exc:
+                        if 'exhausted' in str(exc):
+                            _blocked(store, scope, directory, 'exhausted', str(exc), action=page_action(directory))
+                        _blocked(store, scope, directory, 'ineligible', str(exc))
                 if deadline is not None and time.monotonic() >= deadline:
                     raise DeliveryError('delivery time budget exhausted before acknowledgment retry')
                 correction = ('\n\nTRANSPORT CORRECTION: The prior page response was rejected. '
@@ -598,6 +718,76 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                 directory, step, response = call(retry_prompt, 'page', page, retry_span)
 
         def final_call():
+            grant = None
+            if (store / completion_recovery.GRANT).exists():
+                try:
+                    grant = completion_recovery.load_grant(store)
+                except DeliveryError:
+                    _blocked(store, scope, None, 'ineligible',
+                             'completion recovery grant is unreadable or malformed; no inference; the allowance cannot be renewed')
+                problem = completion_recovery.grant_problem(grant)
+                if problem:
+                    _blocked(store, scope, None, 'ineligible', problem)
+            if grant is not None and grant['sequence'] == len(receipts) + 1:
+                failed = store / grant['failed_step']
+                target_number = grant['recovery_execution_dir']
+                target = store / 'steps' / f'{target_number:06d}'
+                try:
+                    if not completion_recovery.stage_eligible(scope['stage']):
+                        _blocked(store, scope, failed, 'ineligible',
+                                 'completion recovery grant present for an ineligible stage; ignored; no inference')
+                    _, failed_step, _ = recover_pending(failed, 'final', None)
+                    expected = completion_recovery.binding(store, failed, failed_step, scope, pinned)
+                    if any(grant.get(key) != value for key, value in expected.items()):
+                        _blocked(store, scope, failed, 'ineligible',
+                                 'completion recovery grant does not match the failed execution; no inference')
+                    if pinned['model'] != grant.get('model') or pinned['provider'] != grant.get('provider'):
+                        _blocked(store, scope, failed, 'ineligible',
+                                 'completion recovery grant model/provider does not match the pinned delivery; no inference')
+                    original = (failed / 'prompt.txt').read_bytes().decode('utf-8')
+                    if digest(original.encode('utf-8')) != grant['prompt_sha256']:
+                        _blocked(store, scope, failed, 'ineligible',
+                                 'completion recovery prompt does not match the failed execution; no inference')
+                    # The category always comes from the preserved, re-validated response; an
+                    # existing audit record must match it exactly.
+                    problem = completion_recovery.classify(
+                        (failed / 'response.txt').read_bytes().decode('utf-8'), bundle_hash,
+                        {p['id'] for p in active['pages']})
+                    if problem is None:
+                        raise ValueError('the failed step has a valid completion; nothing to recover')
+                    failure_path = failed / 'completion-failure.json'
+                    if (json.loads(failure_path.read_bytes())
+                            != completion_recovery.failure_record(problem, bundle_hash, failed_step)):
+                        raise ValueError('completion failure record does not match the failed step')
+                    category = problem['category']
+                    prompt = completion_recovery.recovery_prompt(original, category, bundle_hash)
+                except Blocked:
+                    raise
+                except _CORRUPT:
+                    _blocked(store, scope, failed, 'ineligible',
+                             'completion recovery failed execution no longer validates; no inference; the allowance cannot be renewed')
+                if target.exists():
+                    if (target / 'pending-step.json').exists() and not (target / 'receipt.json').exists():
+                        try:
+                            return recover_pending(target, 'final', None)
+                        except Blocked:
+                            raise
+                        except _CORRUPT:
+                            _blocked(store, scope, target, 'ineligible',
+                                     'completion recovery result failed validation; no inference; the single recovery allowance is spent')
+                    _blocked(store, scope, target, 'uncertain',
+                             'completion recovery execution was interrupted after dispatch; its result is uncertain; no duplicate inference; the recovery allowance is spent')
+                if not target.exists():
+                    try:
+                        completion_recovery.check_recovery_budget(prompt)
+                    except DeliveryError:
+                        _blocked(store, scope, failed, 'ineligible',
+                                 'completion recovery request exceeds the bounded request limit; no inference')
+                    try:
+                        completion_recovery.publish_barrier(store)
+                    except OSError as exc:
+                        raise DeliveryError('completion recovery grant is not yet durable; no inference; retry nickquisition run') from exc
+                    return call(prompt, 'final', execution_dir=target_number)
             candidates = []
             for directory in sorted((store / 'steps').glob('*')):
                 if (directory / 'request.json').exists() and not (directory / 'receipt.json').exists():
@@ -607,7 +797,8 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
             if candidates:
                 directory = candidates[-1]
                 if not (directory / 'pending-step.json').exists():
-                    raise DeliveryError('interrupted final execution lacks a recoverable result; no duplicate inference')
+                    _blocked(store, scope, directory, 'uncertain',
+                             'interrupted final execution lacks a recoverable result; no duplicate inference')
                 return recover_pending(directory, 'final', None)
             return call(_request(active, bundle_hash, display_purpose, notes, receipts=receipts,
                                  task_contract=display_contract), 'final')
@@ -646,6 +837,28 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                 pending.pop(0)
         while not final:
             directory, step, response = final_call()
+            problem = completion_recovery.classify(response, bundle_hash, {p['id'] for p in active['pages']})
+            if problem is not None:
+                record = completion_recovery.failure_record(problem, bundle_hash, step)
+                failure_path = directory / 'completion-failure.json'
+                if failure_path.exists():
+                    if json.loads(failure_path.read_bytes()) != record:
+                        raise DeliveryError('completion failure record changed')
+                else:
+                    save(failure_path, record)
+                if scope['job_id'] == 'standalone' or not completion_recovery.stage_eligible(scope['stage']):
+                    _blocked(store, scope, directory, 'ineligible',
+                             f"{scope['member']} {scope['stage']} completion rejected ({problem['category']}); ballot and standalone completions are never retried by completion recovery; the original response is preserved",
+                             category=problem['category'])
+                if (store / 'completion-recovery.json').exists():
+                    _blocked(store, scope, directory, 'exhausted',
+                             f"{scope['member']} {scope['stage']} completion rejected ({problem['category']}); the completion recovery allowance (1) for this delivery is spent; original and recovery responses are preserved",
+                             category=problem['category'])
+                ref = step_reference(store, directory, scope)
+                _blocked(store, scope, directory, 'recoverable',
+                         f"{scope['member']} {scope['stage']} completion rejected ({problem['category']}); the original response is preserved",
+                         category=problem['category'],
+                         action=f'with explicit user authorization run nicks nickquisition recover-completion {scope["job_id"]} --failed-step {ref} --reason "<authorization>", then nicks nickquisition run {scope["job_id"]}')
             if 'complete' not in envelope_or_empty(response):
                 request = envelope(response, 'requests')
                 pages = request.get('requests')
@@ -653,11 +866,11 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                     raise DeliveryError('invalid evidence page request')
                 _, history, repeated = _progress(active, receipts)
                 if repeated is not None and set(pages) == set(repeated):
-                    raise DeliveryError('repeated unchanged evidence request after corrective guidance: '
+                    _blocked(store, scope, directory, 'ineligible', 'repeated unchanged evidence request after corrective guidance: '
                                         + ', '.join(repeated) + f'; {len(repeated)} repeated IDs, '
                                         + f'{MAX_REVISITS-revisits} cycles remaining')
                 if revisits >= MAX_REVISITS:
-                    raise DeliveryError('evidence revisit limit reached; necessary evidence not reliably delivered')
+                    _blocked(store, scope, directory, 'ineligible', 'evidence revisit limit reached; necessary evidence not reliably delivered')
                 # An unavailable original is a failure, never quietly ignored.
                 for page in pages:
                     read_page(source, active, page)
@@ -689,15 +902,37 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                 shutil.copyfile(d / 'selection.json', output / 'selection.json'); break
         save(output / 'delivery-ref.json', {'receipt': str(cp), 'sha256': digest(cp.read_bytes()),
                                            'bundle': str(bundle_dir), 'manifest': bundle_hash})
+        notes = ['bounded evidence delivered; originals and judge-private steps preserved']
+        try:
+            grant = completion_recovery.load_grant(store)
+        except DeliveryError:
+            grant = None
+        if grant is not None:
+            target = store / 'steps' / f"{grant['recovery_execution_dir']:06d}"
+            if (target / 'receipt.json').exists():
+                notes.append('completion recovered once after a rejected completion envelope (' + grant['failed_step'] + ')')
         return EvilResult(ok=True, model=pinned['model'], tokens_in=tokens_in, tokens_out=tokens_out,
-                          notes=['bounded evidence delivered; originals and judge-private steps preserved'])
+                          notes=notes)
     except InvocationError as exc:
         (output / 'response.txt').write_text('')
+        error = 'INCOMPLETE evidence delivery: ' + str(exc)[:500]
+        if exc.kind == 'final' and exc.result.error_class != 'refused':
+            steps = sorted((store / 'steps').glob('[0-9]' * 6))
+            directory = steps[-1] if steps else None
+            detail = 'failed final execution is never repeated; no duplicate inference'
+            record = {'version': 1, 'state': 'uncertain', 'category': None,
+                      'member': scope.get('member') if scope else None,
+                      'stage': scope.get('stage') if scope else None,
+                      'failed_step': step_reference(store, directory, scope) if directory is not None else None,
+                      'detail': detail, 'action': '', 'recorded_at': time.time()}
+            save(store / 'blocked.json', record)
+            error = 'INCOMPLETE evidence delivery: ' + str(exc)[:300] + '; BLOCKED (uncertain): ' + detail + '. Resume cannot make progress.'
         return EvilResult(ok=False, error_class=exc.result.error_class, model=exc.result.model,
-                          error='INCOMPLETE evidence delivery: ' + str(exc)[:500])
+                          error=error)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         (output / 'response.txt').write_text('')
-        return EvilResult(ok=False, error_class='evidence', error='INCOMPLETE evidence delivery: ' + str(exc)[:500])
+        limit = 1000 if isinstance(exc, Blocked) else 500
+        return EvilResult(ok=False, error_class='evidence', error='INCOMPLETE evidence delivery: ' + str(exc)[:limit])
 
 
 def envelope_or_empty(text):

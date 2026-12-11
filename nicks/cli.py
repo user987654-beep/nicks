@@ -69,6 +69,15 @@ def _restore_policy(args, settings, saved):
     return restore(settings, saved)
 
 
+def _print_blocked(db, job_id, stream):
+    try:
+        from .completion_recovery import diagnose, describe
+        for item in diagnose(db, job_id):
+            print(describe(item), file=stream, flush=True)
+    except Exception:
+        pass
+
+
 def _routes(settings, db, only: list[str] | None) -> list[Route]:
     routes = discover(settings, db)
     if only:
@@ -503,6 +512,10 @@ def cmd_nickquisition(args) -> int:
         from .evidence_recovery import authorize_job_page
         print(json.dumps(authorize_job_page(db, job, args.failed_step, args.reason), indent=2))
         return EXIT_OK
+    if args.action == 'recover-completion':
+        from .completion_recovery import authorize_job
+        print(json.dumps(authorize_job(db, job, args.failed_step, args.reason), indent=2))
+        return EXIT_OK
     runners = {"evil": RoleRunner(db, settings, "evil"), "good": RoleRunner(db, settings, "good"),
                **_neutral_runners(settings)}
     log = lambda m: print(f"[nicks] nickquisition: {m}", file=sys.stderr, flush=True)
@@ -537,17 +550,29 @@ def cmd_nickquisition(args) -> int:
         n = (cur or {}).get("round") or 1
         print(nq_live.render_announcement(db, job["id"], n, colour=nq_live.use_colour(shown_to)), file=shown_to,
               flush=True)
-        v = nq.run_independent(db, job["id"], settings, runners, test_cmd=args.test_cmd, log=log)
+        try:
+            v = nq.run_independent(db, job["id"], settings, runners, test_cmd=args.test_cmd, log=log)
+        except nq.NickquisitionError:
+            _print_blocked(db, job['id'], sys.stderr)
+            raise
+        _print_blocked(db, job['id'], sys.stderr)
     elif args.action == "convene":
         v = nq.convene(db, job["id"], runners,
                        timeout=settings.nq_timeout, retry_failed=args.retry_failed, log=log, settings=settings)
     elif args.action == "show":
-        rnd = nq._round(db, job["id"], args.round)
+        try:
+            rnd = nq._round(db, job["id"], args.round)
+        except nq.NickquisitionError:
+            # A delivery can block before any round exists (e.g. Good's initial
+            # investigation); its diagnostics must still be visible.
+            _print_blocked(db, job['id'], sys.stdout)
+            raise
         if not nq.publication_ready(db, job['id'], rnd['round']):
             print(f"Round {rnd['round']}: private submissions remain sealed.")
             for member in nq.MEMBERS:
                 submitted = member in nq.ballots(db, job['id'], rnd['round'])
                 print(f"{nq.NAMES[member]}: {'submitted' if submitted else 'pending'}")
+            _print_blocked(db, job['id'], sys.stdout)
             return EXIT_OK
         for m, b in nq.ballots(db, job["id"], rnd["round"]).items():
             print(f"{nq.NAMES[m]:<13} {('INVALID' if not b['valid'] else b['vote']):<8} model={b['model']} "
@@ -555,6 +580,7 @@ def cmd_nickquisition(args) -> int:
             print(f"    justification: {b['justification']}")
             print(f"    deliberation:  {b['deliberation']}")
         print(f"EVIDENCE: {rnd['evidence_path']}")
+        _print_blocked(db, job['id'], sys.stdout)
         return EXIT_OK
     else:   # verdict: recomputed from the database and raw outputs, no model involved
         v = nq.verify(db, job["id"], args.round)
@@ -1296,7 +1322,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     nq = sub.add_parser("nickquisition", help="The Nickquisition: open a round, Good Nick's ballot, convene Evil and "
                                               "Neutral Nick, inspect, and the authoritative verdict")
-    nq.add_argument("action", choices=["run", "open", "scale", "submit", "convene", "show", "verdict", "retry-page", "retry-ballots"],
+    nq.add_argument("action", choices=["run", "open", "scale", "submit", "convene", "show", "verdict", "retry-page", "retry-ballots", "recover-completion"],
                     help="open runs any missing Phase A work of Evil and Neutral Nick itself")
     nq.add_argument("job", nargs="?", help="job id or prefix (default: latest)")
     nq.add_argument("--test-cmd", help="open: objective test command, run on base and reviewed revision in a jail")
@@ -1308,8 +1334,8 @@ def build_parser() -> argparse.ArgumentParser:
                                      "recorded as self-declared on the ballot)")
     nq.add_argument("--file", help="submit: deliberation text file ('-' or omitted: stdin)")
     nq.add_argument("--retry-failed", action="store_true", help="convene: re-run member executions that failed")
-    nq.add_argument('--failed-step', help='retry-page: exact failed step directory relative to this job')
-    nq.add_argument('--reason', help='retry-page/retry-ballots: explicit user authorization reason')
+    nq.add_argument('--failed-step', help='retry-page/recover-completion: exact failed step directory relative to this job')
+    nq.add_argument('--reason', help='retry-page/recover-completion/retry-ballots: explicit user authorization reason')
     nq.add_argument('--max-seconds', type=int, default=3600,
                     help='retry-ballots: separately authorized recovery deadline (60..7200 seconds)')
     nq.add_argument('--allow-incomplete-council', metavar='REASON',
