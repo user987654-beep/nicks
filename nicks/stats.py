@@ -11,6 +11,7 @@ Structure for reuse (benchmarks, dashboards): `discover()` -> journal paths, `ru
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -493,3 +494,126 @@ def compute(paths, include_unconcluded: bool = False) -> dict:
 
 def to_json(summary: dict) -> str:
     return json.dumps(summary, indent=2, sort_keys=True, default=str)
+
+
+# --------------------------------------------------------------------------- context transmission
+
+def _blocks(text: str):
+    for block in re.split(r"\n\s*\n", text):
+        if block.strip():
+            yield block
+
+
+def _prompt_of(root: Path, row: dict) -> bytes | None:
+    step = row.get("step")
+    if not step:
+        return None
+    path = Path(step) if Path(step).is_absolute() else root / step
+    try:
+        return (path / "prompt.txt").read_bytes()
+    except OSError:
+        return None
+
+
+def context_rows(paths, ids=None) -> list[dict]:
+    """One record per recorded invocation with the bytes it sent. New rows carry request_bytes from telemetry;
+    older rows are measured from the persisted prompt.txt (source 'prompt.txt'); unknown stays None."""
+    out = []
+    wanted = set(ids or ())
+    for journal in discover(paths):
+        db = open_readonly(journal)
+        try:
+            try:
+                rows = [dict(r) for r in db.conn.execute("SELECT * FROM invocations ORDER BY started_at, id")]
+            except sqlite3.Error:
+                continue
+        finally:
+            db.conn.close()
+        for r in rows:
+            if wanted and r.get("job_id") not in wanted:
+                continue
+            data = _prompt_of(journal.parent, r)
+            sent, source = r.get("request_bytes"), "telemetry"
+            if sent is None and data is not None:
+                sent, source = len(data), "prompt.txt"
+            elif sent is None:
+                source = None
+            out.append({**r, "sent_bytes": sent, "sent_source": source, "_prompt": data})
+    return out
+
+
+def context_summary(paths, ids=None) -> dict:
+    """Per-stage and per-workflow transmission totals, with repetition measured on the persisted prompts:
+    a blank-line block already sent earlier in the same workflow counts as repeated bytes (exact SHA-256)."""
+    rows = context_rows(paths, ids)
+    stages: dict[str, dict] = {}
+    flows: dict[str, dict] = {}
+    seen: dict[str, set] = {}
+    for r in rows:
+        key = f"{r.get('job_kind')}/{r.get('phase')}/{r.get('role')}"
+        flow = r.get("job_id") or "unattributed"
+        for bucket in (stages.setdefault(key, {}), flows.setdefault(flow, {})):
+            bucket["calls"] = bucket.get("calls", 0) + 1
+            bucket["failed"] = bucket.get("failed", 0) + (r.get("outcome") != "success")
+            if r["sent_bytes"] is not None:
+                bucket["sent_bytes"] = bucket.get("sent_bytes", 0) + r["sent_bytes"]
+                bucket["max_request_bytes"] = max(bucket.get("max_request_bytes", 0), r["sent_bytes"])
+                bucket["measured_calls"] = bucket.get("measured_calls", 0) + 1
+            if r.get("prompt_bytes") is not None:
+                bucket["constructed_bytes"] = bucket.get("constructed_bytes", 0) + r["prompt_bytes"]
+            for f in ("input_tokens", "cached_input_tokens", "output_tokens"):
+                if r.get(f) is not None:
+                    bucket[f] = bucket.get(f, 0) + r[f]
+            if r.get("input_tokens") is not None:
+                bucket["usage_reported_calls"] = bucket.get("usage_reported_calls", 0) + 1
+            bucket["elapsed_s"] = round(bucket.get("elapsed_s", 0) + (r.get("elapsed_s") or 0), 3)
+        data = r.pop("_prompt")
+        if data is not None:
+            known = seen.setdefault(flow, set())
+            rep, mine = 0, set()
+            for block in _blocks(data.decode("utf-8", "replace")):
+                raw = block.encode("utf-8")
+                digest = hashlib.sha256(raw).hexdigest()
+                if digest in known:              # sent in an EARLIER prompt of this workflow
+                    rep += len(raw)
+                mine.add(digest)
+            known |= mine
+            flows[flow]["repeated_bytes"] = flows[flow].get("repeated_bytes", 0) + rep
+            flows[flow]["scanned_bytes"] = flows[flow].get("scanned_bytes", 0) + len(data)
+    return {"version": 1, "token_counts": "provider-reported only; calls without a report are counted separately",
+            "stages": stages, "workflows": flows,
+            "totals": {k: sum(s.get(k, 0) for s in stages.values())
+                       for k in ("calls", "failed", "sent_bytes", "input_tokens", "cached_input_tokens",
+                                 "output_tokens", "usage_reported_calls", "measured_calls")}}
+
+
+def render_context(summary: dict) -> str:
+    def kb(v):
+        return "-" if v is None else f"{v / 1024:,.0f}"
+
+    def mt(v):
+        return "-" if v is None else f"{v / 1e6:.2f}"
+
+    def rows_for(items, extra):
+        out = []
+        for name, s in sorted(items.items(), key=lambda kv: -(kv[1].get("input_tokens") or 0)):
+            cached = (f"{100 * s.get('cached_input_tokens', 0) / s['input_tokens']:.0f}%"
+                      if s.get("input_tokens") else "-")
+            row = [name, str(s["calls"]), str(s.get("failed", 0)), kb(s.get("sent_bytes")),
+                   kb(s.get("max_request_bytes")), mt(s.get("input_tokens")), cached,
+                   f"{s.get('usage_reported_calls', 0)}/{s['calls']}", f"{s.get('elapsed_s', 0) / 60:.1f}"]
+            out.append(row + extra(s))
+        return out
+
+    head = ["calls", "failed", "sent KB", "max KB", "in Mtok", "cached", "usage", "min"]
+    lines = ["CONTEXT TRANSMISSION (sent = prompt submitted to the model CLI; tokens = provider-reported)", ""]
+    lines += table(["stage", *head], rows_for(summary["stages"], lambda s: []))
+    lines += ["", "Per workflow (repeated = blank-line blocks already sent earlier in the same workflow):", ""]
+    lines += table(["workflow", *head, "repeated"],
+                   rows_for(summary["workflows"], lambda s: [
+                       f"{100 * s['repeated_bytes'] / s['scanned_bytes']:.0f}%" if s.get("scanned_bytes") else "-"]))
+    t = summary["totals"]
+    lines += ["", f"TOTAL: {t['calls']} calls ({t['failed']} not successful), {kb(t['sent_bytes'])} KB sent "
+                  f"({t['measured_calls']} measured), {mt(t['input_tokens'])} M input tokens reported for "
+                  f"{t['usage_reported_calls']} calls"]
+    return "\n".join(lines)

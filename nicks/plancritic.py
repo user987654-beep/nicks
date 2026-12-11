@@ -136,8 +136,11 @@ def run_critic(db, settings, plan: dict, log=lambda m: None) -> dict:
     for role in settings.dev_plan_critic_models:
         spec = (getattr(settings, "dev_plan_critic_specs", {}) or {}).get(role) or \
             (settings.council_subscription or {}).get(role)
-        from .policy import allows
+        from .policy import allows, high_usage_block
         if not spec or not allows(settings, spec["provider"]):
+            continue
+        if (why := high_usage_block(settings, spec["model"])):
+            log(f"Plan Critic: {role} skipped: {why}")
             continue
         n = len(list(cdir.glob("attempt-*"))) + 1
         out = cdir / f"attempt-{n}-{role}"

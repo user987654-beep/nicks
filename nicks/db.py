@@ -284,6 +284,8 @@ class DB:
             self.conn.executescript(SCHEMA)
             from .telemetry import SCHEMA as TELEMETRY_SCHEMA
             self.conn.executescript(TELEMETRY_SCHEMA)        # per-invocation usage telemetry (nicks/telemetry.py)
+            from .telemetry import migrate as migrate_telemetry
+            migrate_telemetry(self.conn)
             from .admission import SCHEMA as ADMISSION_SCHEMA
             self.conn.executescript(ADMISSION_SCHEMA)
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(attempts)")}

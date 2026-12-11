@@ -259,18 +259,49 @@ def _read(p) -> str:
     return Path(p).read_bytes().decode("utf-8") if p and Path(p).exists() else ""
 
 
-# Rounds opened with this marker in their stored gates render bounded test output and a capped omitted-context
-# line. Rounds without it are rebuilt exactly as they were frozen (ballot recovery compares bytes).
-EVIDENCE_RENDERING = 'bounded-1'
+# Rounds opened with a marker in their stored gates render bounded test output and a capped omitted-context
+# line. Rounds are always rebuilt with the rendering they were frozen with (ballot recovery compares bytes):
+# 'bounded-1' (head + tail only) stays exactly as it was; new rounds use 'bounded-2', which adds a mandatory
+# deterministic extract of every warning/error/failure-like line from the omitted middle.
+LEGACY_BOUNDED_RENDERING = 'bounded-1'
+EVIDENCE_RENDERING = 'bounded-2'
 GATE_HEAD_CHARS = 4_000
 GATE_TAIL_CHARS = 16_000
+SIGNAL_MAX_DISTINCT = 300          # more distinct signal lines than this: the complete log becomes mandatory
+SIGNAL_MAX_CHARS = 24_000          # signal lines are never cut; a longer extract makes the complete log mandatory
+SIGNAL = re.compile(r"warn|error|fail|exception|traceback|deprecat|skip|xfail|xpass|assert|fatal|panic|abort|"
+                    r"timed? ?out|killed|segfault|not ok|unexpected|denied|refused|cannot|could not|unable|"
+                    r"leak|unclosed|corrupt|invalid|mismatch|flaky|retry", re.I)
 
 
 def _bounded(gates: dict) -> bool:
-    return gates.get('rendering') == EVIDENCE_RENDERING
+    return gates.get('rendering') in (LEGACY_BOUNDED_RENDERING, EVIDENCE_RENDERING)
 
 
-def _gate_output(run, bounded: bool = False):
+def gate_signals(hidden: str, first_line: int) -> tuple[str, bool]:
+    """(extract, complete). Every distinct line of ``hidden`` that matches SIGNAL, complete and verbatim, with its
+    count and first/last line numbers in the full log. ``complete`` is False when those lines cannot all be listed in
+    full: the caller must then make the complete log mandatory."""
+    found: dict[str, list[int]] = {}
+    for n, line in enumerate(hidden.split('\n'), start=first_line):
+        if SIGNAL.search(line):
+            entry = found.setdefault(line, [0, n, n])
+            entry[0] += 1
+            entry[2] = n
+    if len(found) > SIGNAL_MAX_DISTINCT or sum(len(line) for line in found) > SIGNAL_MAX_CHARS:
+        return (f"[{len(found)} distinct warning/error/failure-like lines ({sum(len(x) for x in found)} characters) "
+                f"in the omitted part: too much to list in full; the complete output is a MANDATORY document of "
+                f"this round's evidence]"), False
+    rows = []
+    for line, (count, first, last) in sorted(found.items(), key=lambda kv: kv[1][1]):
+        where = f"line {first}" if count == 1 else f"x{count}, lines {first}-{last}"
+        rows.append(f"  ({where}) {line}")
+    head = (f"[Deterministic extract of the omitted part: {len(found)} distinct line(s) matching warning/error/failure "
+            f"patterns, verbatim, in order of first occurrence. Lines not matching are not classified here.]")
+    return head + ("\n" + "\n".join(rows) if rows else "\n  (no matching line in the omitted part)"), True
+
+
+def _gate_output(run, bounded: bool = False, rendering: str | None = None):
     if not run.get('output_path'):
         return run['output_tail']  # Historical jobs retained only the tail.
     data = Path(run['output_path']).read_bytes()
@@ -280,11 +311,45 @@ def _gate_output(run, bounded: bool = False):
     if not bounded or len(text) <= GATE_HEAD_CHARS + GATE_TAIL_CHARS:
         return text
     hidden = text[GATE_HEAD_CHARS:-GATE_TAIL_CHARS]
+    if rendering != EVIDENCE_RENDERING:          # legacy 'bounded-1' rounds: exactly as frozen
+        return (text[:GATE_HEAD_CHARS] +
+                f"\n[... {len(hidden)} characters ({len(hidden.encode('utf-8'))} bytes) of this run's output are not shown "
+                f"here. The complete output ({len(data)} bytes, sha256 {run['output_sha256']}) is retained by the "
+                f"orchestrator and is a requestable document of this round's evidence bundle ...]\n" +
+                text[-GATE_TAIL_CHARS:])
+    extract, complete = gate_signals(*_hidden_lines(text))
+    where = ("is a requestable document of this round's evidence bundle" if complete else
+             "is a MANDATORY document of this round's evidence bundle")
     return (text[:GATE_HEAD_CHARS] +
             f"\n[... {len(hidden)} characters ({len(hidden.encode('utf-8'))} bytes) of this run's output are not shown "
-            f"here. The complete output ({len(data)} bytes, sha256 {run['output_sha256']}) is retained by the "
-            f"orchestrator and is a requestable document of this round's evidence bundle ...]\n" +
-            text[-GATE_TAIL_CHARS:])
+            f"in full here. The complete output ({len(data)} bytes, sha256 {run['output_sha256']}) is retained by the "
+            f"orchestrator and {where} ...]\n" + extract + "\n[... end of extract; the output's last "
+            f"{GATE_TAIL_CHARS} characters follow ...]\n" + text[-GATE_TAIL_CHARS:])
+
+
+def _hidden_lines(text: str) -> tuple[str, int]:
+    """Every whole line that is not shown complete in the head or tail (including lines crossing either
+    boundary), and the line number of the first one."""
+    start = text.rfind('\n', 0, GATE_HEAD_CHARS) + 1
+    tail = len(text) - GATE_TAIL_CHARS
+    if text[tail - 1] == '\n':
+        end = tail - 1                  # the tail starts on a line boundary: its first line is fully visible
+    else:
+        end = text.find('\n', tail)
+        end = len(text) if end < 0 else end
+    return text[start:end], text[:start].count('\n') + 1
+
+
+def gate_log_required(run, rendering: str | None) -> bool:
+    """Whether a round's complete verification log must be delivered (not merely requestable)."""
+    if rendering not in (LEGACY_BOUNDED_RENDERING, EVIDENCE_RENDERING):
+        return True
+    if rendering == LEGACY_BOUNDED_RENDERING:
+        return False
+    text = Path(run['output_path']).read_bytes().decode('utf-8', errors='replace')
+    if len(text) <= GATE_HEAD_CHARS + GATE_TAIL_CHARS:
+        return False
+    return not gate_signals(*_hidden_lines(text))[1]
 
 
 def _neutral_phase_a(db, job_id: str) -> str:
@@ -358,7 +423,8 @@ def build_evidence(db, job: dict, artifact: str, gates: dict, round_: int, *, bo
         "neutral": _read(Path(nruns[-1]["dir"]) / "response.txt") if nruns else neutral_unavailable(db, job["id"]),
         "gates": json.dumps({k: v for k, v in gates.items() if k not in ("head_runs", "base_runs", "rendering")},
                             indent=2) + "\n\n" +
-                 "\n".join(f"[{side} run {i + 1}] exit {r['exit_code']}\n{_gate_output(r, bounded)}"
+                 "\n".join(f"[{side} run {i + 1}] exit {r['exit_code']}\n"
+                           f"{_gate_output(r, bounded, gates.get('rendering'))}"
                            for side in ("head", "base") for i, r in enumerate(gates.get(f"{side}_runs", []))),
     }
     if exception.exists():
@@ -694,7 +760,10 @@ def open_round(db, job_id: str, *, test_cmd: str | None = None, new_round: bool 
         from .evidence_sources import classify_source
         has_archive = any(classify_source(rel, raw) == 'archive'
                           for rel, raw in changed_sources(job['snapshot']))
-        if len(evidence.encode('utf-8')) + 10_000 > MAX_REQUEST or has_archive:
+        # A complete verification log the rendering declares mandatory is only deliverable through the bundle.
+        log_required = any(gate_log_required(r, gates.get('rendering'))
+                           for side in ('head_runs', 'base_runs') for r in gates.get(side, []) if r.get('output_path'))
+        if len(evidence.encode('utf-8')) + 10_000 > MAX_REQUEST or has_archive or log_required:
             from .judicial_evidence import attach
             attach(db, job, row)
         return {**current_round(db, job_id), "reused": False}

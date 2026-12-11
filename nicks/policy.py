@@ -1,5 +1,6 @@
 """Host metadata and durable provider authorization, independent of agent roles."""
 import random
+import re
 from dataclasses import asdict
 from copy import deepcopy
 
@@ -15,7 +16,9 @@ class NoDevSubscription(ValueError):
     """Neither the Codex (Luna) nor the Claude (Haiku) subscription worker is available."""
 FIELDS = ("host", "subscription_profile", "authorized_subscriptions", "restricted", "role_models", "hybrid_council", "council_subscription",
           "council_composition", "dev_workers", "dev_plan_critic_models", "dev_plan_critic_specs",
-          "neutral_openai_models", "neutral_anthropic_models", "evil_model")
+          "neutral_openai_models", "neutral_anthropic_models", "evil_model",
+          "high_usage_models", "allow_high_usage_models")
+HIGH_USAGE_HINT = "enable with `nicks config set high-usage-models on`"
 
 
 def validate(s):
@@ -45,7 +48,9 @@ def validate(s):
     for role, spec in s.council_subscription.items():
         if not isinstance(spec, dict) or spec.get("provider") not in ("codex", "claude") or not isinstance(spec.get("model"), str):
             raise ValueError("invalid subscription worker " + str(role))
-    for name in ("council_composition", "dev_workers", "dev_plan_critic_models", "neutral_openai_models", "neutral_anthropic_models", "review_context_exclude"):
+    if not isinstance(s.allow_high_usage_models, bool):
+        raise ValueError("allow_high_usage_models must be true or false")
+    for name in ("council_composition", "dev_workers", "dev_plan_critic_models", "neutral_openai_models", "neutral_anthropic_models", "review_context_exclude", "high_usage_models"):
         val = getattr(s, name)
         if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
             raise ValueError(name + " must be a string list")
@@ -75,6 +80,53 @@ def resolve(s):
     return s
 
 
+def is_family(entry) -> bool:
+    """A model-list entry naming a family ("sol", "astra"), not an exact model id."""
+    return isinstance(entry, str) and re.fullmatch(r"[a-z]+", entry) is not None
+
+
+def in_family(model, family) -> bool:
+    """gpt-6.2-sol, gpt-6-sol and a dated gpt-6-sol-2026-11 are in family "sol"; gpt-6-sol-mini (a different
+    tier) and codex-auto-review are not. The family is the id's last segment, ignoring trailing date parts."""
+    if not isinstance(model, str):
+        return False
+    parts = model.split("-")
+    while len(parts) > 1 and parts[-1].isdigit():
+        parts.pop()
+    return parts[-1] == family
+
+
+def matches(entry, model) -> bool:
+    return in_family(model, entry) if is_family(entry) else model == entry
+
+
+def expand_models(entries, catalog) -> list:
+    """Exact ids as given; each family as its catalog models in catalog order (newest first). No duplicates."""
+    out = []
+    for entry in entries:
+        for m in ([m for m in catalog if in_family(m, entry)] if is_family(entry) else [entry]):
+            if m not in out:
+                out.append(m)
+    return out
+
+
+def high_usage_block(s, model) -> str | None:
+    """Why ``model`` may not be dispatched under ``s`` (a high-usage model without the opt-in), or None."""
+    if any(matches(h, model) for h in (s.high_usage_models or ())) and not s.allow_high_usage_models:
+        return f"{model} is a high-usage model (it uses subscription limits fastest); {HIGH_USAGE_HINT}"
+    return None
+
+
+def openai_models(s) -> list:
+    """The ordered Codex model entries (families or ids) for subscription roles (Architect, Good, Evil, Neutral's
+    eligible pool); expand_models() resolves families against the catalog. Opted in, high-usage entries come
+    first; otherwise any configured high-usage model stays in the list only to be reported as skipped."""
+    base = list(s.neutral_openai_models)
+    if s.allow_high_usage_models:
+        return [m for m in (s.high_usage_models or ()) if m not in base] + base
+    return base
+
+
 def snapshot(s):
     resolve(s)
     data = asdict(s)
@@ -91,6 +143,10 @@ def restore(s, policy):
     # profile, resolving legacy auto once rather than inheriting current defaults.
     if policy and "authorized_subscriptions" not in policy:
         s.authorized_subscriptions = None
+    # Policies saved before high-usage gating keep their exact saved model order (Astra included, nothing
+    # prepended), so unfinished jobs and pinned judges resume with the models they started with.
+    if policy and "allow_high_usage_models" not in policy:
+        s.allow_high_usage_models, s.high_usage_models = True, []
     validate(s)
     return resolve(s)
 
@@ -155,7 +211,8 @@ def worker_order(s):
     if roles == DEFAULT_DEV_WORKERS:     # default development workflow: subscription workers only
         roles = [k for k in DEV_ROLES if k in s.council_subscription and allows(s, s.council_subscription[k]["provider"])]
     return [k for k in roles if (k == "free" and not s.restricted) or
-            (k in s.council_subscription and allows(s, s.council_subscription[k]["provider"]))]
+            (k in s.council_subscription and allows(s, s.council_subscription[k]["provider"])
+             and not high_usage_block(s, s.council_subscription[k]["model"]))]
 
 
 def route_allowed(s, route):
@@ -178,9 +235,31 @@ def candidates(db, s, role):
     out = []
     for spec in specs:
         prov = {"codex": "openai", "claude": "anthropic"}.get(spec["provider"], spec["provider"])
-        if allows(s, prov) and statuses[prov].available and spec["model"] in statuses[prov].models:
-            out.append((prov, spec["model"]))
+        if not (allows(s, prov) and statuses[prov].available):
+            continue
+        # A family entry ("sol") stands for every available model of that family, in status order.
+        for model in ([m for m in statuses[prov].models if in_family(m, spec["model"])] if is_family(spec["model"])
+                      else [spec["model"]] if spec["model"] in statuses[prov].models else []):
+            if not high_usage_block(s, model) and (prov, model) not in out:   # refusals: role_model_notes()
+                out.append((prov, model))
     return out
+
+
+def role_model_notes(s, role=None) -> list[str]:
+    """Explicitly configured models (role_models, evil_model, Council/critic routes) that are not dispatched
+    because they are high-usage models without the opt-in."""
+    notes = []
+    for r, specs in sorted((s.role_models or {}).items()):
+        if role in (None, r):
+            notes += [f"role_models[{r}]: {why}" for x in specs if (why := high_usage_block(s, x.get("model")))]
+    if role in (None, "evil") and s.evil_model and (why := high_usage_block(s, s.evil_model)):
+        notes.append(f"evil_model: {why}")
+    if role is None:
+        for name, routes in (("council_subscription", s.council_subscription or {}),
+                             ("dev_plan_critic_specs", getattr(s, "dev_plan_critic_specs", {}) or {})):
+            notes += [f"{name}[{k}]: {why}" for k, v in sorted(routes.items())
+                      if (why := high_usage_block(s, v.get("model")))]
+    return notes
 
 
 def excluding(runner, providers):
@@ -220,13 +299,27 @@ class RoleRunner:
     def version(self):
         return "Council subscription role runner (" + self.role + ")"
 
+    def _pinned_reserve(self) -> bool:
+        """The pinned model is a family member Codex now hides but still accepts (see ProviderStatus.reserve)."""
+        from .neutral import provider_statuses
+        st = provider_statuses(self.db, self.s).get(self.provider)
+        return bool(st and st.available and self.model in st.reserve and self.provider not in self.exclude_providers
+                    and allows(self.s, self.provider) and not high_usage_block(self.s, self.model))
+
     def run(self, *args, **kwargs):
         # Every model call below is a leaf runner invocation; attribute it to this role and journal.
         from . import telemetry
         with telemetry.labels(db=self.db, role=self.role):
             return self._run(*args, **kwargs)
 
-    def _run(self, prompt, snapshot, out_dir, timeout, resume_thread=None, session_store=None, evidence_only=False):
+    def _run(self, prompt, snapshot, out_dir, timeout, resume_thread=None, session_store=None, evidence_only=False,
+             toolless_context="", standalone_prompt=None, transcript_name="conversation.txt"):
+        """``toolless_context``: material a tool-using engine reads from its workspace but a tool-less engine needs
+        inline (appended only for tool-less engines). ``standalone_prompt``: a complete self-contained prompt for a
+        tool-less engine asked to resume a session whose transcript it does not hold (e.g. after an engine
+        fallback), so it never receives an update that refers to context it never saw. ``transcript_name``: the
+        tool-less transcript file in the session store, so independent sessions (e.g. debate re-attack epochs)
+        never continue each other's transcript."""
         import json
         import shutil
         import time
@@ -240,10 +333,12 @@ class RoleRunner:
         blocked_providers = set()
         specs = [x for x in candidates(self.db, self.s, self.role) if x[0] not in self.exclude_providers]
         if self.pinned:
-            specs = [x for x in specs if x == (self.provider, self.model)]
+            specs = [x for x in specs if x == (self.provider, self.model)] or (
+                [(self.provider, self.model)] if self._pinned_reserve() else [])
         elif self.model:
             specs.sort(key=lambda x: x != (self.provider, self.model))
-        res = EvilResult(ok=False, error_class="unavailable", error="no eligible subscription model for " + self.role)
+        res = EvilResult(ok=False, error_class="unavailable", error="no eligible subscription model for " + self.role
+                         + "".join("; " + n for n in role_model_notes(self.s, self.role)))
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
@@ -251,7 +346,8 @@ class RoleRunner:
             # Recheck provider health after a quota/auth failure; do not hammer its other models.
             if provider in blocked_providers:
                 continue
-            if (provider, model) not in candidates(self.db, self.s, self.role):
+            if (provider, model) not in candidates(self.db, self.s, self.role) and not (
+                    self.pinned and self._pinned_reserve()):
                 continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -270,23 +366,32 @@ class RoleRunner:
                         res = EvilResult(ok=False, error_class="isolation",
                                          error="write-capable Claude sessions lack a kernel credential boundary")
                         break
+                    prior = None
+                    if resume_thread or session_store:
+                        store = Path(session_store) if session_store else out_dir
+                        history = store / transcript_name
+                        owner = store / (transcript_name + ".thread")    # the session this transcript continues
+                        prior = (history.read_text() if resume_thread and history.exists()
+                                 and (not owner.exists() or owner.read_text() == resume_thread) else "")
+                    if prior == "" and resume_thread and standalone_prompt is not None:
+                        cprompt = standalone_prompt              # no transcript to continue: self-contained form
+                    else:
+                        cprompt = prompt + toolless_context
                     if not evidence_only:
-                        prompt = "You have no tools. Use the supplied repository context; submit any reproducible evidence through the existing protocol.\n" + prompt
+                        cprompt = "You have no tools. Use the supplied repository context; submit any reproducible evidence through the existing protocol.\n" + cprompt
                     if resume_thread or session_store:
                         # Claude is tool-less: retain only this role's transcript in its private store.
-                        store = Path(session_store) if session_store else out_dir
                         store.mkdir(parents=True, exist_ok=True)
-                        history = store / "conversation.txt"
-                        prior = history.read_text() if resume_thread and history.exists() else ""
                         from .request_context import relay, sizes, INLINE
-                        request = prior + '\n' + prompt
+                        request = prior + '\n' + cprompt
                         runner = ClaudeRunner(**kw)
                         if self.role == 'architect' and max(sizes(request).values()) > INLINE:
                             res = relay(request, attempt, lambda p, d, t: runner.run(model, p, snapshot, d, t), remaining)
                         else:
                             res = runner.run(model, request, snapshot, attempt, remaining)
                         if res.ok:
-                            history.write_text(prior + "\n" + prompt + "\n" + (attempt / "response.txt").read_text())
+                            history.write_text(prior + "\n" + cprompt + "\n" + (attempt / "response.txt").read_text())
+                            owner.write_text(res.thread_id or resume_thread or "")
                             # Actual CLI session identity is retained; history belongs only to this role.
                     else:
                         # Claude is tool-less. Supply bounded repository context in the prompt,
@@ -294,7 +399,7 @@ class RoleRunner:
                         from .patchworker import source_context, SCHEMA, apply_proposal
                         context = ("" if evidence_only else source_context(snapshot, budget=self.s.dev_critic_context_bytes,
                                                  per_file=self.s.dev_critic_file_bytes))
-                        request = prompt + context
+                        request = cprompt + context
                         if self.proposal_scope:
                             request += "\nReturn ONLY a JSON proposal matching " + SCHEMA + "\nAllowed scope: " + json.dumps(self.proposal_scope)
                         from .request_context import relay, sizes, INLINE

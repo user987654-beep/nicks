@@ -77,13 +77,29 @@ def check_claude_subscription() -> str:
     return str(oauth.get("subscriptionType") or "subscription")
 
 
-def openai_catalog() -> list[str] | None:
-    """Models Codex says this login can use (`codex debug models`); None if the catalog is unavailable."""
+def _catalog_entries() -> list[dict] | None:
+    """`codex debug models`, in the catalog's priority order; None if the catalog is unavailable."""
     try:
         p = subprocess.run([codex_bin(), "debug", "models"], capture_output=True, text=True, timeout=60, env=base_env())
-        return [m["slug"] for m in json.loads(p.stdout).get("models", []) if m.get("slug")] if p.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        if p.returncode != 0:
+            return None
+        models = [m for m in json.loads(p.stdout).get("models", []) if isinstance(m, dict) and m.get("slug")]
+        models.sort(key=lambda m: m.get("priority") if isinstance(m.get("priority"), (int, float)) else float("inf"))
+        return models
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError, TypeError):
         return None
+
+
+def _slugs(entries, listed=False):
+    return None if entries is None else [m["slug"] for m in entries
+                                         if not listed or m.get("visibility", "list") != "hide"]
+
+
+def openai_catalog(listed: bool = False) -> list[str] | None:
+    """Models Codex says this login can use, in the catalog's priority order; None if the catalog is unavailable.
+    ``listed``: only models Codex itself offers for selection (not hidden or retiring ones); model families are
+    expanded from these."""
+    return _slugs(_catalog_entries(), listed)
 
 
 @dataclass
@@ -92,6 +108,9 @@ class ProviderStatus:
     available: bool
     reason: str
     models: list = field(default_factory=list)
+    # Family members Codex now hides (e.g. retiring): never newly selected, but a judge already pinned to one
+    # may still resume with it while the catalog accepts it.
+    reserve: list = field(default_factory=list)
     skipped: dict = field(default_factory=dict)
 
 
@@ -123,7 +142,7 @@ def provider_statuses(db, settings) -> dict[str, ProviderStatus]:
     out["anthropic"] = st
     # openai
     so = ProviderStatus("openai", False, "")
-    catalog = None
+    catalog = listed = None
     if not allows(settings, "codex"):
         so.reason = "excluded by subscription profile"
     elif not Path(codex_bin()).exists():
@@ -131,14 +150,25 @@ def provider_statuses(db, settings) -> dict[str, ProviderStatus]:
     else:
         try:
             check_subscription_auth()
-            catalog = openai_catalog()
+            entries = _catalog_entries()                 # one fetch: full membership and the listed subset
+            catalog, listed = _slugs(entries), _slugs(entries, listed=True)
             so.available = True
             so.reason = "ChatGPT subscription" + ("" if catalog is not None else " (model catalog unavailable)")
         except EvilUnavailable as exc:
             so.reason = str(exc)
     out["openai"] = so
     from . import billing
-    for prov, status, models in (("anthropic", st, allow), ("openai", so, list(settings.neutral_openai_models))):
+    from .policy import expand_models, high_usage_block, is_family, openai_models
+    openai_entries = openai_models(settings)
+    for fam in (e for e in openai_entries if is_family(e)):
+        if listed is None:
+            so.skipped[fam] = "model family: needs Codex's model catalog, which is unavailable"
+        elif not expand_models([fam], listed):
+            so.skipped[fam] = "model family: no listed model of this family in Codex's catalog for this login"
+    selectable = expand_models(openai_entries, listed or [])
+    hidden = [m for m in expand_models([e for e in openai_entries if is_family(e)], catalog or [])
+              if m not in selectable]
+    for prov, status, models in (("anthropic", st, allow), ("openai", so, selectable + hidden)):
         if not allows(settings, prov):
             status.available, status.reason = False, "excluded by subscription profile"
         pb = _blocked(db, f"neutral:{prov}")
@@ -150,15 +180,23 @@ def provider_statuses(db, settings) -> dict[str, ProviderStatus]:
                 status.available, status.reason = False, f"{status.reason}; {gate.summary()}"
         for m in models:
             ok_bill, why_bill = billing.model_allowed(prov, m)
-            if not ok_bill:
+            if (why_hu := high_usage_block(settings, m)):
+                status.skipped[m] = why_hu
+            elif not ok_bill:
                 status.skipped[m] = why_bill
             elif prov == "openai" and catalog is not None and m not in catalog:
                 status.skipped[m] = "not in Codex's model catalog for this login"
             elif (b := _blocked(db, f"neutral:{prov}/{m}")):
                 status.skipped[m] = b
+            elif prov == "openai" and m in hidden:
+                status.reserve.append(m)
             else:
                 status.models.append(m)
-        if status.available and not status.models:
+        if status.available and not status.models and status.reserve:
+            # Still usable for a judge pinned to a hidden model; nothing can be newly selected (empty models).
+            status.reason = (f"{status.reason}; no selectable model (hidden models remain only for judges already "
+                             f"pinned to them)")
+        elif status.available and not status.models:
             status.available, status.reason = False, f"{status.reason}; no allowlisted model is currently available"
     return out
 
@@ -174,22 +212,27 @@ def select(db, job_id: str, settings, *, avoid: set[str], exclude: set[str] | No
     eligible = {p: [m for m in s.models if m not in exclude] for p, s in statuses.items() if s.available}
     if "neutral" in settings.role_models:
         specs = settings.role_models["neutral"]
+        from .policy import matches
         eligible = {p: [m for m in ms if any(
             {"codex": "openai", "claude": "anthropic"}.get(x["provider"], x["provider"]) == p
-            and x["model"] == m for x in specs)] for p, ms in eligible.items()}
+            and matches(x["model"], m) for x in specs)] for p, ms in eligible.items()}
     eligible = {p: ms for p, ms in eligible.items() if ms}
     notes = []
     if force_provider:
         if force_provider not in eligible:
-            raise NeutralUnavailable(f"provider {force_provider!r} is not eligible: {statuses[force_provider].reason}")
+            from .policy import role_model_notes
+            raise NeutralUnavailable(f"provider {force_provider!r} is not eligible: {statuses[force_provider].reason}"
+                                     + "".join("; " + n for n in role_model_notes(settings, "neutral")))
         providers = [force_provider]
         reason = "operator-forced" if reason == "initial" else reason
         notes.append(f"provider forced by the operator ({force_provider}); not a random provider draw")
     else:
         providers = sorted(eligible)
     if not providers:
+        from .policy import role_model_notes
         raise NeutralUnavailable("no eligible Neutral Nick provider: " +
-                                 "; ".join(f"{p}: {s.reason or 'no models'}" for p, s in statuses.items()))
+                                 "; ".join([f"{p}: {s.reason or 'no models'}" for p, s in statuses.items()]
+                                           + role_model_notes(settings, "neutral")))
     if len(eligible) == 1 and not force_provider:
         other = next(p for p in PROVIDERS if p not in eligible)
         notes.append(f"reduced provider diversity: only {providers[0]} is eligible ({other}: "

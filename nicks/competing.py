@@ -714,7 +714,7 @@ def judgment_job(db, settings, plan):
         sources.append({'label': name, 'path': str(dest), 'sha256': result['sha256'],
                         'route': spec['provider'] + '/' + spec['model'], 'family': spec['model'],
                         'actual_model': result['model'], 'basis': 'comparison/reconciliation; not blind independent reviews'})
-    brief = dev.review_brief(db, plan, integrated['tasks'])
+    brief = dev.review_brief(db, plan, integrated['tasks'], integrated if integrated.get('gitdir') else None)
     if prior:
         brief += ('\nThe comparison contributions below concern the original selected implementation at '
                   + record['selected_result']['commit'] + '. Additional verified correction tasks are now included. '

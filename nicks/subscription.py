@@ -34,6 +34,10 @@ def subscription_routes(settings) -> tuple[list[Route], dict[str, str]]:
         if not allows(settings, provider):
             problems[role] = "excluded by subscription profile"
             continue
+        from .policy import high_usage_block
+        if (why := high_usage_block(settings, model)):
+            problems[role] = why
+            continue
         try:
             if provider == "codex":
                 if not Path(codex_bin()).exists():

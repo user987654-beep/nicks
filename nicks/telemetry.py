@@ -20,6 +20,11 @@ journal row whose ``dir`` contains it (attempts, dev_attempts, adversary_runs) a
 set by callers that know more (e.g. ``RoleRunner`` sets the Council role). The row is written to the
 journal that owns that directory, so it lives next to the job and attempt records it describes.
 
+Context size: ``prompt_bytes`` is the prompt the caller built, ``request_bytes``/``request_sha256`` describe the
+prompt.txt the runner submitted (a bundle reference when request_context.prepare rewrote it), and
+``context_json`` is the builder's own component breakdown (:func:`register_context`), matched by exact prompt
+hash. These are measured byte counts, never token estimates.
+
 Never stored: prompts, responses, tool output, credentials or any other content. Token counts are what the
 provider's CLI reported; a value the provider did not report is NULL, never 0 and never an estimate.
 Telemetry must never change engine behaviour: every failure in here is swallowed.
@@ -68,10 +73,67 @@ CREATE TABLE IF NOT EXISTS invocations (      -- one row per launched model CLI 
     usage_status        TEXT,                 -- reported | partial | unavailable
     usage_source        TEXT,                 -- which provider event the numbers come from
     usage_raw           TEXT,                 -- JSON: the provider's numeric usage fields, verbatim
-    orchestrator_pid    INTEGER
+    orchestrator_pid    INTEGER,
+    prompt_bytes        INTEGER,              -- UTF-8 bytes of the prompt the caller constructed (measured, exact)
+    request_bytes       INTEGER,              -- UTF-8 bytes of the prompt actually submitted to the CLI (after any
+                                              -- bundle-reference rewrite); not the provider's wire size
+    request_sha256      TEXT,                 -- SHA-256 of the submitted prompt (identity only, never content)
+    context_json        TEXT                  -- JSON: component label -> bytes, registered by the prompt builder
 );
 CREATE INDEX IF NOT EXISTS invocations_job ON invocations(job_id, started_at);
 """
+
+# Columns added after the first release; older journals get them as NULL (nothing is backfilled or guessed).
+ADDED_COLUMNS = (("prompt_bytes", "INTEGER"), ("request_bytes", "INTEGER"), ("request_sha256", "TEXT"),
+                 ("context_json", "TEXT"))
+
+
+def migrate(conn) -> None:
+    """Add nullable columns missing from journals created before they existed (idempotent)."""
+    import sqlite3
+    have = {row[1] for row in conn.execute("PRAGMA table_info(invocations)")}
+    for name, decl in ADDED_COLUMNS:
+        if name not in have:
+            try:
+                conn.execute(f"ALTER TABLE invocations ADD COLUMN {name} {decl}")
+            except sqlite3.OperationalError as exc:
+                # Another process opening the same journal added it first: that is the desired end state.
+                if "duplicate column" not in str(exc).lower():
+                    raise
+                if name not in {row[1] for row in conn.execute("PRAGMA table_info(invocations)")}:
+                    raise
+
+_components: dict[str, dict] = {}        # sha256(prompt) -> {label: bytes}; see register_context
+_components_lock = __import__("threading").Lock()
+_COMPONENTS_MAX = 256
+
+
+def _sha(text: str) -> str:
+    return __import__("hashlib").sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def register_context(prompt: str, components: dict) -> None:
+    """Record how a builder assembled ``prompt``: ``{label: bytes}`` (plus optional numeric extras such as
+    ``dedup_bytes_saved``). The record is keyed by the SHA-256 of the exact prompt text, so it can only ever be
+    attached to an invocation whose constructed prompt is byte-identical. Sizes only, never content."""
+    try:
+        clean = {str(k): int(v) for k, v in components.items()
+                 if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        with _components_lock:
+            _components[_sha(prompt)] = clean
+            while len(_components) > _COMPONENTS_MAX:
+                _components.pop(next(iter(_components)))
+    except Exception as exc:
+        _warn("could not register context components", exc)
+
+
+def _components_for(prompt) -> dict | None:
+    if not isinstance(prompt, str):
+        return None
+    with _components_lock:
+        found = _components.get(_sha(prompt))
+    return dict(found) if found else None
+
 
 _labels: contextvars.ContextVar[dict] = contextvars.ContextVar("nicks_telemetry_labels", default={})
 _current: contextvars.ContextVar = contextvars.ContextVar("nicks_telemetry_invocation", default=None)
@@ -303,6 +365,7 @@ def _connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), timeout=30, isolation_level=None)
     conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript(SCHEMA)
+    migrate(conn)
     return conn
 
 
@@ -341,6 +404,8 @@ class Invocation:
         self.exit_code = None
         self.timed_out = self.interrupted = False
         self.done = False
+        self.prompt_bytes: int | None = None
+        self.context: dict | None = None
 
     # Called from run_supervised, i.e. only when a process really starts.
     def launched(self) -> None:
@@ -372,7 +437,8 @@ class Invocation:
                        "step": "/".join(rel) or str(self.out_dir), "link_table": link[0] if link else None,
                        "link_id": link[1] if link else None, "engine": self.engine, "provider": self.provider,
                        "model_requested": self.model, "started_at": self.started_at, "outcome": "running",
-                       "orchestrator_pid": os.getpid()}
+                       "orchestrator_pid": os.getpid(), "prompt_bytes": self.prompt_bytes,
+                       **self._submitted()}
                 reap(conn)
                 conn.execute(f"INSERT INTO invocations({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
                              tuple(row.values()))
@@ -381,6 +447,20 @@ class Invocation:
         except Exception as exc:
             self.id = None
             _warn("could not record invocation start", exc)
+
+    def _submitted(self) -> dict:
+        """Size and hash of the prompt the runner persisted for this process (prompt.txt is written before
+        launch by every leaf runner and is what the CLI receives), plus the builder's component record."""
+        out = {"request_bytes": None, "request_sha256": None, "context_json": None}
+        try:
+            data = (self.out_dir / "prompt.txt").read_bytes()
+            out["request_bytes"] = len(data)
+            out["request_sha256"] = __import__("hashlib").sha256(data).hexdigest()
+        except OSError:
+            pass
+        if self.context:
+            out["context_json"] = json.dumps(self.context, sort_keys=True)
+        return out
 
     def exited(self, exit_code, timed_out: bool, interrupted: bool) -> None:
         self.t1 = time.monotonic()
@@ -454,18 +534,25 @@ def instrument(engine: str, provider, model, out_dir: str, skip=None):
 
         @functools.wraps(fn)
         def wrapper(self, *args, **kwargs):
-            ctx = None                        # decided here; the runner itself is called exactly once, below
+            ctx, ctx_prompt = None, (None, None)  # decided here; the runner itself is called exactly once, below
             try:
                 bound = sig.bind(self, *args, **kwargs)
                 bound.apply_defaults()
                 a = bound.arguments
                 if skip is None or not skip(self, a):
                     ctx = invocation(engine, provider(self, a), model(self, a), Path(a[out_dir]))
+                    constructed = a.get("prompt")
+                    if isinstance(constructed, str):
+                        ctx_prompt = (len(constructed.encode("utf-8", "surrogatepass")),
+                                      _components_for(constructed))
+                    else:
+                        ctx_prompt = (None, None)
             except Exception as exc:          # never let telemetry stop a model call
                 _warn("could not prepare invocation", exc)
             if ctx is None:
                 return fn(self, *args, **kwargs)
             with ctx as inv:
+                inv.prompt_bytes, inv.context = ctx_prompt
                 res = fn(self, *args, **kwargs)
                 inv.finish(ok=bool(getattr(res, "ok", False)), error_class=getattr(res, "error_class", None),
                            model_actual=getattr(res, "model", None))

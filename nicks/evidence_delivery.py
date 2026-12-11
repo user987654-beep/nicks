@@ -1024,6 +1024,58 @@ def delivery_store(job_id, member, stage, provider, model, runner=None):
     return job_dir(job_id) / 'bounded-investigations' / member / digest(key.encode())[:16]
 
 
+BRIEF_IN_REQUEST = ' [contained byte for byte in the original request; delivered by its pages; requestable copy]'
+COVERAGE_LABEL = 'Changed-source coverage (where each changed file is delivered; verified against the request bytes)'
+AGGREGATE_REST_LABEL = ('Changed text sources not contained verbatim in the original request '
+                        '(verbatim bytes with path framing)')
+
+
+_BOUNDARIES = (b'\n--- ', b'\n=== ')
+
+
+def _complete_at(request: bytes, offset: int, rel: str, raw: bytes) -> bool:
+    framed = f'--- {rel} ---\n'.encode('utf-8') + raw
+    if request[offset:offset + len(framed)] != framed or (offset and request[offset - 1:offset] != b'\n'):
+        return False
+    rest = request[offset + len(framed):]
+    return rest in (b'', b'\n') or rest.startswith(_BOUNDARIES) or (raw.endswith(b'\n') and rest.startswith((b'--- ', b'=== ')))
+
+
+def framed_offset(request: bytes, rel: str, raw: bytes) -> int | None:
+    """Offset of a complete, verbatim copy of the file (with its '--- path ---' framing) in the request, where the
+    copy is not merely a prefix of longer text: it must be followed by the next framed file, a section end or the end
+    of the request. None when there is no such copy."""
+    framed = f'--- {rel} ---\n'.encode('utf-8') + raw
+    start = request.find(framed)
+    while start >= 0:
+        if _complete_at(request, start, rel, raw):
+            return start
+        start = request.find(framed, start + 1)
+    return None
+
+
+def _verify_coverage(bundle_dir, manifest, original_prompt):
+    """Re-prove every 'original request' entry of a coverage document: the exact framed file bytes must still be
+    inside the frozen request at the recorded offset. Any mismatch refuses delivery (no inference)."""
+    doc = next((d for d in manifest['documents'] if d['label'] == COVERAGE_LABEL), None)
+    if doc is None:
+        return
+    request = original_prompt.encode('utf-8')
+    try:
+        records = json.loads((Path(bundle_dir) / 'sources' / doc['sha256']).read_bytes())
+    except (OSError, ValueError) as exc:
+        raise DeliveryError('changed-source coverage record is unreadable') from exc
+    for c in records:
+        if c.get('delivered_in') != 'original request':
+            continue
+        head = f"--- {c['path']} ---\n".encode('utf-8')
+        offset = c.get('offset')
+        body = request[offset + len(head):offset + len(head) + c['bytes']] if isinstance(offset, int) else b''
+        if (not isinstance(offset, int) or digest(body) != c['sha256']
+                or not _complete_at(request, offset, c['path'], body)):
+            raise DeliveryError(f"changed-source coverage no longer matches the original request: {c['path']}")
+
+
 def _transport(prompt, job, member, stage, runner, provider, model, out, timeout):
     """Bound oversized blind investigations/challenges too, without sharing other members' notes."""
     from .evidence_bundle import create_bundle, manifest_hash, load_bundle
@@ -1096,17 +1148,35 @@ def _transport(prompt, job, member, stage, runner, provider, model, out, timeout
     compact = not existing.exists()
     brief = str((job.get('params') or {}).get('brief') or '(no additional brief supplied)')
     brief_label = 'Original review scope / brief (verbatim)'
+    request_bytes = original_prompt.encode('utf-8')
     if compact:
-        entries.append({'label': brief_label, 'data': brief.encode('utf-8')})
+        # A brief the original request already carries byte for byte is delivered by the request's own
+        # pages; its separate copy stays indexed and requestable, and the containment is re-proved on use.
+        contained = brief.encode('utf-8') in request_bytes
+        entries.append({'label': brief_label + (BRIEF_IN_REQUEST if contained else ''),
+                        'data': brief.encode('utf-8'), 'required': not contained})
     # All changed text is required, in a contiguous document rather than a separate
     # model request for every tiny file. Exact per-file originals remain indexed.
     # Binary originals stay explicitly requestable; base64 archives are not source
     # text. A judge needing their contents must request them before attesting.
     text_sources = []
     classified_sources = []
+    coverage = []
     for rel, raw in sources:
         if compact:
             classified = source_entries(rel, raw)
+            offset = (framed_offset(request_bytes, rel, raw)
+                      if any(e['label'].startswith('UTF-8 source view:') for e in classified) else None)
+            if offset is not None:
+                # Delivered verbatim and completely (same framing, followed by the next framed file, a section end
+                # or the end of the request) inside the original request: not repeated in the aggregate.
+                coverage.append({'path': rel, 'sha256': digest(raw), 'bytes': len(raw),
+                                 'delivered_in': 'original request', 'offset': offset})
+                classified_sources.extend(dict(e, required=False) for e in classified
+                                          if not e['label'].startswith(('UTF-8 source view:', 'Decoded source view:')))
+                continue
+            coverage.append({'path': rel, 'sha256': digest(raw), 'bytes': len(raw),
+                             'delivered_in': 'changed sources aggregate'})
             for entry in classified:
                 if entry['label'].startswith(('UTF-8 source view:', 'Decoded source view:')):
                     # Keep the established aggregate framing used by existing
@@ -1133,7 +1203,14 @@ def _transport(prompt, job, member, stage, runner, provider, model, out, timeout
             entries.append({'label': 'Reviewed source: ' + rel, 'data': raw, 'required': True})
     if compact and sources:
         entries.extend(classified_sources)
-        entries.insert(1, {'label': aggregate_label, 'data': b''.join(text_sources)})
+        if any(c['delivered_in'] == 'original request' for c in coverage):
+            # Every changed file is accounted for: verbatim in the request, or in the (smaller) aggregate.
+            entries.insert(1, {'label': COVERAGE_LABEL,
+                               'data': json.dumps(coverage, indent=1, sort_keys=True).encode('utf-8')})
+            if text_sources:
+                entries.insert(1, {'label': AGGREGATE_REST_LABEL, 'data': b''.join(text_sources)})
+        else:
+            entries.insert(1, {'label': aggregate_label, 'data': b''.join(text_sources)})
     if existing.exists():
         # An interrupted historical delivery pins its original page layout and
         # mandatory set. Resume those bytes without rebuilding from today's policy.
@@ -1144,9 +1221,12 @@ def _transport(prompt, job, member, stage, runner, provider, model, out, timeout
     original = manifest['documents'][0]
     if (bundle_dir / 'sources' / original['sha256']).read_bytes() != original_prompt.encode('utf-8'):
         raise DeliveryError('original investigation request differs from the frozen bundle')
-    brief_doc = next((d for d in manifest['documents'] if d['label'] == brief_label), None)
+    brief_doc = next((d for d in manifest['documents'] if d['label'].startswith(brief_label)), None)
     if brief_doc and (bundle_dir / 'sources' / brief_doc['sha256']).read_bytes() != brief.encode('utf-8'):
         raise DeliveryError('review scope / brief differs from the frozen bundle')
+    if brief_doc and brief_doc['label'].endswith(BRIEF_IN_REQUEST) and brief.encode('utf-8') not in original_prompt.encode('utf-8'):
+        raise DeliveryError('the brief is marked as delivered within the original request, but the request lacks it')
+    _verify_coverage(bundle_dir, manifest, original_prompt)
     root_hash = manifest_hash(manifest)
     (Path(out) / 'prompt.txt').parent.mkdir(parents=True, exist_ok=True)
     (Path(out) / 'prompt.txt').write_text(prompt)

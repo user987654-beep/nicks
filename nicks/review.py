@@ -117,8 +117,12 @@ def build_prompt(snap: dict, diff_text: str, brief: str | None, inline_limit: in
         files += render(pkg, Path(snap.get("snapshot_dir") or ""), boundary)
         material = (", the full text of the changed files" +
                     (" and related unchanged files selected by the engine" if pkg["included"] else ""))
-    return PROMPT_TEMPLATE.format(head_desc=head_desc, base_desc=base_desc, brief=brief_txt, diff=diff_text,
-                                  boundary=boundary, files=files, material=material)
+    prompt = PROMPT_TEMPLATE.format(head_desc=head_desc, base_desc=base_desc, brief=brief_txt, diff=diff_text,
+                                    boundary=boundary, files=files, material=material)
+    from .telemetry import register_context
+    parts = {'brief': len(brief_txt.encode()), 'diff': len(diff_text.encode()), 'files': len(files.encode())}
+    register_context(prompt, dict(parts, instructions=len(prompt.encode()) - sum(parts.values())))
+    return prompt
 
 
 def create_job(db, snap: dict, prompt: str, settings: Settings, params: dict, job_id: str | None = None) -> str:

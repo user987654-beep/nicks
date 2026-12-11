@@ -62,6 +62,16 @@ nicks config show
 
 The default Hybrid mode also permits free/local routes. Use `nicks config set mode hybrid` to enable it.
 
+Codex's Astra models use up the Codex 5-hour usage limit much faster than Sol, so Nicks never uses them by
+default. Codex roles start on the newest Sol model in Codex's own model catalog; model lists name families
+(`sol`, `terra`, `astra`), so new model versions are picked up without configuration changes. If your plan has
+headroom, opt in:
+
+```sh
+nicks config set high-usage-models on    # Astra becomes eligible and is preferred for Codex roles
+nicks config set high-usage-models off   # the default
+```
+
 ## Use it
 
 In Claude Code, start with `/nicks dev "Describe the feature"`. In Codex CLI, use the installed `nicks` skill. The underlying CLI is the same:

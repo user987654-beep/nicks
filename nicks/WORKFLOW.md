@@ -4,7 +4,8 @@ The Python CLI owns scheduling, persistence, isolation, evidence and voting. Hos
 Set `NICKS_HOST=codex|claude` for attribution and `NICKS_SUBSCRIPTION_PROFILE=auto|claude-only|codex-only|both`
 for authorization, or use the equivalent config.json fields. Set `NICKS_RESTRICTED=1` for subscription workers only.
 Use `nicks config set subscriptions PROFILE`, `nicks config set mode hybrid|restricted`, and `nicks config show`
-for persistent defaults. New jobs accept `--subscriptions` and `--mode`; existing jobs keep saved policy.
+for persistent defaults. High-usage Codex models (Astra) are never dispatched unless the user opts in with
+`nicks config set high-usage-models on`; never enable it yourself. New jobs accept `--subscriptions` and `--mode`; existing jobs keep saved policy.
 Restricted limits model destinations, not source privacy or application security. Claude Haiku development
 uses tool-less JSON proposals validated/applied by Python in isolated worktrees, with normal scope and tests.
 Profile exclusions apply to planning, critics, workers and judges; host choice never enables a provider.

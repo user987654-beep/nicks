@@ -144,11 +144,13 @@ def host_choice(db, settings):
     """
     from .policy import candidates
     pool = candidates(db, settings, 'architect')
-    strong = {'codex': ('openai', settings.neutral_openai_models),
+    from .policy import openai_models
+    strong = {'codex': ('openai', openai_models(settings)),
               'claude': ('anthropic', settings.neutral_anthropic_models)}
     for host in (('claude', 'codex') if settings.host == 'claude' else ('codex', 'claude')):
         provider, models = strong[host]
-        eligible = [m for p, m in pool if p == provider and m in models]
+        from .policy import matches
+        eligible = [m for p, m in pool if p == provider and any(matches(e, m) for e in models)]
         if eligible:
             return host, eligible[0]
     raise dev.PlanError('no eligible strong Codex or Claude Architect for native skill delivery')

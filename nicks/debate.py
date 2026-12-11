@@ -498,6 +498,12 @@ at the plan's base commit: read it, and run commands (no network) to check your 
 {state}
 """
 
+def _inline_sources(sources: str) -> str:
+    """The same base-commit files inline, for an engine without file tools."""
+    return ("\n\n=== SOURCE FILE CONTENTS (base commit; you have no file tools, so they are supplied inline) ===\n"
+            + sources + "\n=== END SOURCE FILE CONTENTS ===\n") if sources else ""
+
+
 EVIL_UPDATE = """DEBATE UPDATE (turn {turn}).
 
 {news}
@@ -541,15 +547,11 @@ You inherit Evil Nick's remaining chips: {chips} (spent chips are gone; nothing 
 {request}
 === END REQUEST {b} ===
 
-=== THE ORIGINAL PLAN, v1 {b} ===
-{v1}
-=== END ORIGINAL PLAN {b} ===
-
 === THE REVISED PLAN, v{to} (hash {hash}) {b} ===
 {manifest}
 === END REVISED PLAN {b} ===
 
-=== THE CUMULATIVE CHANGES v1 -> v{to} (unified diff of the manifests) {b} ===
+=== THE CUMULATIVE CHANGES v1 -> v{to} (unified diff of the manifests; every removed v1 line is shown) {b} ===
 {diff}
 === END CHANGES {b} ===
 
@@ -897,20 +899,72 @@ class Debate:
             return terminal(state, f"wall-clock budget ({start['data']['max_seconds']:.0f}s) used", "time")
         return None
 
-    def _evil_prompt(self, state: dict, evs: list[dict], fresh: bool, error: str | None) -> str:
+    def _sources(self, manifest: str) -> tuple[str, str]:
+        """(section for a tool-using Evil, inline section for a tool-less engine). A tool-using Evil reads the same
+        base-commit files in its workspace, so only their paths are sent; nothing is omitted for either engine."""
         from .plancritic import build_inputs
+        _, sources, included, omitted = build_inputs(dict(self.plan, manifest=json.loads(manifest)), self.s)
+        paths = included + omitted
+        listed = ("Read these files in your workspace (the repository at the base commit) as needed:\n"
+                  + "\n".join(f"- {f}" for f in paths)) if paths else "(no existing file is named by the plan)"
+        return listed, sources
+
+    def _version_text(self, state: dict, number: int) -> str:
+        return (self.root / state["versions"][number - 1]["file"]).read_text(encoding="utf-8")
+
+    def _revision_news(self, state: dict, number: int, summary: str) -> str:
+        """A plan revision for a session that already holds version ``number - 1``: the exact unified diff, or the
+        full plan when the diff would not be materially smaller."""
+        import difflib
+        new, old = self._version_text(state, number), self._version_text(state, number - 1)
+        head = (f"PLAN REVISED to v{number} (hash {state['versions'][number - 1]['sha256']}); approvals reset. "
+                f"Summary: {summary}\n")
+        diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), f"v{number - 1}", f"v{number}",
+                                              lineterm="", n=3))
+        if diff and len(diff) < 0.75 * len(new):
+            return head + (f"Exact changes against v{number - 1}, which you already have in this conversation "
+                           f"(unified diff of the plan JSON):\n{diff}")
+        return head + "Full plan:\n" + new
+
+    def _evil_prompt(self, state: dict, evs: list[dict], fresh: bool, error: str | None) -> str:
+        """Tool-using form; see :meth:`_evil_request` for the engine-specific supplements."""
+        return self._evil_request(state, evs, fresh, error)[0]
+
+    def _evil_request(self, state: dict, evs: list[dict], fresh: bool, error: str | None) -> tuple[str, str, str | None]:
+        """(prompt, tool-less supplement, standalone prompt). The standalone prompt is the self-contained fresh
+        form for a tool-less engine that cannot continue this session (None when ``prompt`` is already fresh)."""
+        from .telemetry import register_context
+        if error:
+            # The rejection, plus (for an engine without this session) the complete self-contained request.
+            rejection, _ = self._evil_fresh(state, evs, fresh, error)
+            full, supplement = self._evil_fresh(state, evs, True, None)
+            register_context(rejection, {'rejection': len(rejection.encode())})
+            if fresh:
+                return rejection + "\n\n" + full, supplement, None
+            return rejection, "", rejection + "\n\n" + full + supplement
+        if fresh:
+            prompt, supplement = self._evil_fresh(state, evs, fresh, error)
+            register_context(prompt, {'request': len(prompt.encode()), 'inline_sources_withheld': len(supplement.encode())})
+            return prompt, supplement, None
+        update = self._evil_update(state, evs)
+        standalone, supplement = self._evil_fresh(state, evs, True, None)
+        register_context(update, {'session_update': len(update.encode()),
+                                  'standalone_form_not_sent': len((standalone + supplement).encode())})
+        return update, "", standalone + supplement
+
+    def _evil_fresh(self, state: dict, evs: list[dict], fresh: bool, error: str | None) -> tuple[str, str]:
         protocol = PROTOCOL.format(opp="Architect Nick", chips=state["chips_start"], min=MIN_STAKE, max=MAX_STAKE,
                                    resp=SHOWDOWN_RESPONSES, bmin=BLOCKING_MIN_STAKE, claims=state["max_claims"],
                                    reattacks=state.get("max_reattacks", 0))
         if error:
             return (f"The orchestrator REJECTED your last reply (no state change): {error}\n\n"
-                    + state_text(state, "evil"))
+                    + state_text(state, "evil")), ""
         v = current(state)
         manifest = (self.root / v["file"]).read_text(encoding="utf-8")
         if fresh and state["reattacks"]:
             return self._reattack_prompt(state, evs, protocol, manifest)
         if fresh:
-            _, sources, _, _ = build_inputs(dict(self.plan, manifest=json.loads(manifest)), self.s)
+            listed, sources = self._sources(manifest)
             b = __import__("secrets").token_hex(6)
             history = ""
             turns = [e for e in evs if e["kind"] == "turn"]
@@ -919,9 +973,13 @@ class Debate:
                     "\n".join(f"--- turn by {NAMES[e['actor']]} ---\n" +
                               (self.root / e["data"]["files"][0]["path"]).read_text(encoding="utf-8")[-6000:]
                               for e in turns)
-            return EVIL_OPENING.format(priorities=PRIORITIES, protocol=protocol, b=b, request=self.plan["request"],
-                                       v=len(state["versions"]), hash=v["sha256"], manifest=manifest,
-                                       sources=sources, state=state_text(state, "evil")) + history
+            prompt = EVIL_OPENING.format(priorities=PRIORITIES, protocol=protocol, b=b, request=self.plan["request"],
+                                         v=len(state["versions"]), hash=v["sha256"], manifest=manifest,
+                                         sources=listed, state=state_text(state, "evil")) + history
+            return prompt, _inline_sources(sources)
+        raise AssertionError("an update is built by _evil_update")
+
+    def _evil_update(self, state: dict, evs: list[dict]) -> str:
         last_evil = max((i for i, e in enumerate(evs) if e["kind"] == "turn" and e["actor"] == "evil"), default=-1)
         news = []
         for e in evs[last_evil + 1:]:
@@ -933,16 +991,17 @@ class Debate:
                 news.append(f"Orchestrator evidence run on base {r['base']}: `{r['command']}` -> exit {r['exit_code']}\n"
                             f"{r['output'][-1500:]}")
             if e["data"]["results"].get("version"):
-                news.append(f"PLAN REVISED to v{len(state['versions'])} (hash {v['sha256']}); approvals reset. "
-                            f"Summary: {e['data']['results']['version'].get('summary', '')}\nFull plan:\n{manifest}")
+                number = sum(1 for x in evs[:evs.index(e) + 1]
+                             if x["kind"] == "turn" and x["data"]["results"].get("version")) + 1
+                news.append(self._revision_news(state, number, e["data"]["results"]["version"].get("summary", "")))
         return EVIL_UPDATE.format(turn=state["turns"] + 1, news="\n\n".join(news) or "(no new messages)",
                                   state=state_text(state, "evil"))
 
-    def _reattack_prompt(self, state: dict, evs: list[dict], protocol: str, manifest: str) -> str:
-        """The fresh, independent session of a revision re-attack cycle: the request, the original plan, the revised
-        plan, the exact diff, the debate record (as evidence) and the sources. It names no known defect."""
+    def _reattack_prompt(self, state: dict, evs: list[dict], protocol: str, manifest: str) -> tuple[str, str]:
+        """The fresh, independent session of a revision re-attack cycle: the request, the revised plan, the exact
+        cumulative diff from v1 (which shows every removed v1 line), the debate record (as evidence) and the sources
+        (paths for a tool-using Evil, inline for a tool-less engine). It names no known defect."""
         import difflib
-        from .plancritic import build_inputs
         r = state["reattack_log"][-1]
         ver = lambda i: (self.root / state["versions"][i - 1]["file"]).read_text(encoding="utf-8")
         diff = "\n".join(difflib.unified_diff(ver(1).splitlines(), manifest.splitlines(), "v1", f"v{r['to']}",
@@ -971,15 +1030,16 @@ class Debate:
             assumptions.append(f"- v{i} (addresses {', '.join(v.get('addresses') or []) or '-'}): {v.get('summary', '')}\n"
                                f"  approach: {v.get('approach') or '(not documented)'}"
                                + "".join(f"\n  open trade-off: {t}" for t in (v.get('tradeoffs') or [])))
-        _, sources, _, _ = build_inputs(dict(self.plan, manifest=json.loads(manifest)), self.s)
+        listed, sources = self._sources(manifest)
         return REATTACK_OPENING.format(cycle=r["cycle"], max=state["max_reattacks"], to=r["to"], frm=r["from"],
                                        protocol=protocol, chips=state["chips"]["evil"], min=MIN_STAKE,
-                                       b=__import__("secrets").token_hex(6), request=self.plan["request"], v1=ver(1),
+                                       b=__import__("secrets").token_hex(6), request=self.plan["request"],
                                        hash=current(state)["sha256"], manifest=manifest, diff=diff or "(no textual change)",
                                        concerns="\n".join(concerns) or "(none)",
                                        assumptions="\n".join(assumptions) or "(no revision)",
                                        growth=growth_table([json.loads(ver(i)) for i in range(1, len(state["versions"]) + 1)]),
-                                       record="\n\n".join(record), sources=sources, state=state_text(state, "evil"))
+                                       record="\n\n".join(record), sources=listed,
+                                       state=state_text(state, "evil")), _inline_sources(sources)
 
     def evil_turn(self) -> dict:
         """Run Evil Nick until it makes one valid move (at most 2 protocol retries), or record an interruption."""
@@ -994,12 +1054,15 @@ class Debate:
                 state = self._end(state, b)
                 return state
             fresh = thread is None
-            prompt = self._evil_prompt(state, evs, fresh, error)
+            prompt, supplement, standalone = self._evil_request(state, evs, fresh, error)
             k = sum(1 for e in evs if e["kind"] == "evil_call") + 1
             out = self.root / "evil" / f"call-{k:03d}"
             t0 = time.time()
             res = self.runner().run(prompt, self.root / "workspace", out, self.s.dev_debate_turn_timeout,
-                                    resume_thread=thread, session_store=self.root / "codex-sessions")
+                                    resume_thread=thread, session_store=self.root / "codex-sessions",
+                                    toolless_context=supplement, standalone_prompt=standalone,
+                                    transcript_name=("conversation.txt" if epoch == 0
+                                                     else f"conversation-epoch-{epoch}.txt"))
             if not res.ok and thread and res.error_class in ("runtime", "transient", "empty"):   # e.g. session lost
                 self.log(f"debate: resuming Evil Nick's session failed ({res.error_class}); starting a new session "
                          "with the full record")

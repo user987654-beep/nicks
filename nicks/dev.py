@@ -2207,8 +2207,32 @@ def review_verification(db, plan: dict, head: str) -> dict:
     return result
 
 
-def review_brief(db, plan: dict, tasks: list[str]) -> str:
+def _final_review_diff(integ: dict | None) -> str | None:
+    """The exact diff the Council will be shown for this integration (same flags, exclusions and redaction as
+    snapshot.capture), or None when it cannot be produced (history is then shown in full)."""
+    if not integ:
+        return None
+    try:
+        from .snapshot import _exclude_pathspecs, git, redact
+        # Exactly snapshot.capture's command and environment (the caller's git configuration, e.g. diff.context,
+        # shapes hunks), run in the integration worktree that cmd_review captures.
+        text = git(['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', integ['base'],
+                    integ['head'], *_exclude_pathspecs()], integ['worktree'])
+        return redact(text)[0]
+    except Exception:
+        return None
+
+
+def review_brief(db, plan: dict, tasks: list[str], integ: dict | None = None) -> str:
+    """The architect's scope for reviewers and judges. With ``integ`` (the integration whose cumulative diff
+    accompanies this brief), correction history is compacted by reference (nicks/history_context.py):
+    obligations once per distinct record, and delta hunks already visible verbatim in that diff are named, not
+    repeated. Without it, history is rendered in full."""
+    from .history_context import FinalDiff, compact_delta, dedupe_obligations
     plan = db.dev_plan(plan["id"]) or plan     # fresh detail: a caller's plan may predate the integration runs
+    final_diff = _final_review_diff(integ)
+    compact = final_diff is not None
+    final_lines = FinalDiff(final_diff) if compact else None
     specs = {t["task_id"]: t for t in db.dev_tasks(plan["id"])}
     out = [f"Development Engine plan {plan['id']}: the ACCUMULATED change of task(s) {', '.join(tasks)} against the "
            f"plan's original base {plan['base_sha'][:12]}, implemented by Council workers and verified per task.",
@@ -2217,6 +2241,12 @@ def review_brief(db, plan: dict, tasks: list[str]) -> str:
         from .rework import brief
         out.append(brief(plan['detail']['rework']))
         out.append('Preserved acceptance obligations: ' + json.dumps(plan['detail']['rework']['obligations'], indent=2))
+    records, carried = dedupe_obligations([(tid, specs[tid]['spec'].get('acceptance_history') or [])
+                                           for tid in tasks])
+    if compact and records:
+        out.append('PRIOR ACCEPTANCE OBLIGATIONS of the corrections below (not superseded by their narrower goals). '
+                   'Each distinct record appears once; a correction names the records it carries by "ref":\n'
+                   + json.dumps(records, indent=2, ensure_ascii=False))
     for tid in tasks:
         t = specs[tid]
         r = t.get("result") or {}
@@ -2224,8 +2254,12 @@ def review_brief(db, plan: dict, tasks: list[str]) -> str:
         out += [f"  - acceptance: {a}" for a in t["spec"]["acceptance"]]
         out.append(f"  - permitted scope: {', '.join(t['spec']['scope'])}")
         if t['spec'].get('acceptance_history'):
-            out.append('Prior acceptance obligations for this correction (not superseded by its narrower goal):\n'
-                       + json.dumps(t['spec']['acceptance_history'], indent=2, ensure_ascii=False))
+            if compact:
+                out.append('Prior acceptance obligations for this correction (not superseded by its narrower goal): '
+                           + ', '.join(carried[tid]) + ' (records above, under PRIOR ACCEPTANCE OBLIGATIONS)')
+            else:
+                out.append('Prior acceptance obligations for this correction (not superseded by its narrower goal):\n'
+                           + json.dumps(t['spec']['acceptance_history'], indent=2, ensure_ascii=False))
             out.append('Check changed/deleted tests against these obligations and the correction delta below. '
                        'Equivalent test rewrites are allowed; passing tests or reviewer agreement alone do not '
                        'establish retained coverage. Record current test locations or the exact unresolved gap.')
@@ -2234,8 +2268,18 @@ def review_brief(db, plan: dict, tasks: list[str]) -> str:
                 delta = g(Path(r['gitdir']), None, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
                           r['start'], r['commit'], *_exclude_pathspecs())
                 delta, redactions = redact(delta)
+                shown, stats = compact_delta(delta, final_lines)
+                note = ''
+                if stats['omitted_hunks']:
+                    _store_delta(plan, delta)
+                    note = (f"; {stats['omitted_hunks']} of {stats['hunks']} hunk(s) that only add lines already shown "
+                            f"verbatim in the reviewed diff (each final line accounting for at most one omitted "
+                            f"historical addition) are named with the matching reviewed hunk, not repeated; every "
+                            f"hunk that removes or changes lines is shown in full; the full delta is retained by the "
+                            f"orchestrator for audit as review-history/delta-{_sha(delta)}.patch")
                 out.append(f"Correction delta {r['start']} -> {r['commit']} (historical changes, not a new verdict; "
-                           f"SHA256 {_sha(delta)}, standard secret-path filtering/redactions {redactions}):\n{delta}")
+                           f"SHA256 {_sha(delta)} of the full delta, standard secret-path filtering/redactions "
+                           f"{redactions}{note}):\n{shown}")
             else:
                 out.append('Correction delta unavailable: no verified start/commit evidence. No preservation claim is made.')
     from .testdesign import evidence_brief, test_source_for_judges
@@ -2249,6 +2293,20 @@ def review_brief(db, plan: dict, tasks: list[str]) -> str:
         from .diagnostic import history
         out.append(history(db, plan))
     return "\n".join(out)
+
+
+def _store_delta(plan: dict, delta: str) -> None:
+    """Keep the full correction delta next to the plan (content-addressed; written once)."""
+    try:
+        d = Path(plan['dir']) / 'review-history'
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"delta-{_sha(delta)}.patch"
+        if not path.exists():
+            tmp = path.with_suffix('.tmp')
+            tmp.write_text(delta, encoding='utf-8')
+            tmp.replace(path)
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------------- results for Claude

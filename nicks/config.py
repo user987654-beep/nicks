@@ -75,8 +75,15 @@ class Settings:
     # (`nicks neutral models --probe`). Lightweight tiers (Haiku, *-luna, older generations) are excluded.
     neutral_anthropic_models: list = field(default_factory=lambda: [      # subscription-included only (never Fable)
         "claude-opus-5-5", "claude-sonnet-5-5"])
-    neutral_openai_models: list = field(default_factory=lambda: [
-        "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol"])
+    # Entries are model FAMILIES (a bare word such as "sol": every listed model of that family in Codex's live
+    # catalog, in the catalog's order, newest first) or exact model ids ("gpt-6.1-sol"). Families keep the
+    # defaults current without version numbers in the code. Astra is not in the default list: it uses Codex
+    # subscription limits (the 5-hour window) far faster than Sol. Models in `high_usage_models` (families or
+    # ids) are refused everywhere (roles, Council, workers, critics) unless the user opts in with
+    # `nicks config set high-usage-models on`; opted in, they are preferred first.
+    neutral_openai_models: list = field(default_factory=lambda: ["sol", "terra"])
+    high_usage_models: list = field(default_factory=lambda: ["astra"])
+    allow_high_usage_models: bool = False
     neutral_timeout: float = 480.0
     neutral_max_attempts: int = 3
     neutral_inline_bytes: int = 200_000
@@ -196,6 +203,9 @@ def set_config(key: str, value: str) -> dict:
         if value not in ("auto", "claude-only", "codex-only", "both"): raise ValueError("subscriptions must be auto, claude-only, codex-only, or both")
         data["subscription_profile"] = value
         data.pop("authorized_subscriptions", None)
+    elif key == "high-usage-models":
+        if value not in ("on", "off"): raise ValueError("high-usage-models must be on or off")
+        data["allow_high_usage_models"] = value == "on"
     elif key == "mode":
         if value not in ("hybrid", "restricted"): raise ValueError("mode must be hybrid or restricted")
         data["restricted"] = value == "restricted"

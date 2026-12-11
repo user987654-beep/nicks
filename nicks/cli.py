@@ -146,7 +146,18 @@ def cmd_config(args) -> int:
     s = resolve(load_settings())
     authorized = ", ".join(p for p in ("claude", "codex") if allows(s, p)) or "none"
     print(f"host: {s.host}\nsubscriptions: {s.subscription_profile}\nauthorized: {authorized}\nmode: {'restricted' if s.restricted else 'hybrid'}")
+    print(_high_usage_line(s))
+    from .policy import role_model_notes
+    for note in role_model_notes(s):
+        print(f"  not dispatched: {note}")
     return EXIT_OK
+
+
+def _high_usage_line(s) -> str:
+    models = ", ".join(s.high_usage_models) or "none"
+    return (f"high-usage-models: {'on' if s.allow_high_usage_models else 'off'} ({models}; "
+            + ("eligible and preferred first)" if s.allow_high_usage_models else
+               "never used; `nicks config set high-usage-models on` to enable)"))
 
 
 def _print_result(res: dict, as_json: bool) -> int:
@@ -397,6 +408,10 @@ def cmd_stats(args) -> int:
     """Cross-run statistics over development runs, from recorded data only (nicks/stats.py)."""
     from . import stats
     homes = args.home or [str(state_dir())]
+    if args.context:
+        summary = stats.context_summary(homes, ids=args.id)
+        print(json.dumps(summary, indent=2, sort_keys=True) if args.json else stats.render_context(summary))
+        return EXIT_OK
     summary = stats.compute(homes, include_unconcluded=args.all)
     print(stats.to_json(summary) if args.json else stats.render_text(summary))
     return EXIT_OK
@@ -456,6 +471,10 @@ def cmd_neutral(args) -> int:
     if getattr(args, "timeout", None) is not None: settings.neutral_timeout = args.timeout
     db = open_db()
     if args.action == "models":
+        print(_high_usage_line(settings))
+        from .policy import role_model_notes
+        for note in role_model_notes(settings):
+            print(f"  not dispatched: {note}")
         statuses = neutral.provider_statuses(db, settings)
         for prov, st in statuses.items():
             print(f"{prov:<10} {'eligible' if st.available else 'UNAVAILABLE'} - {st.reason}")
@@ -730,6 +749,10 @@ def cmd_doctor(args) -> int:
               + (f"; models: {', '.join(st.models)}" if st.models else ""))
         for model, why in st.skipped.items():
             print(f"[info] excluded {prov}/{model}: {why}")
+    print(f"[info] {_high_usage_line(settings)}")
+    from .policy import role_model_notes
+    for note in role_model_notes(settings):
+        print(f"[info] not dispatched: {note}")
     routes = []
     if not settings.restricted:
         try:
@@ -1107,7 +1130,7 @@ def _dev_review(db, dev, plan: dict, task: str | None, as_json: bool, diagnostic
     # Always the accumulated change against the plan's ORIGINAL base: a task with everything verified before it,
     # or (no task) the plan's cumulative verified state.
     integ = dev.integrate(db, plan, task)
-    brief = dev.review_brief(db, plan, integ["tasks"])
+    brief = dev.review_brief(db, plan, integ["tasks"], integ)
     argv = ["review", "--repo", integ["worktree"], "--base", integ["base"], "--head", integ["head"],
             "--no-merge-base", "--brief", brief] + (["--json"] if as_json else [])
     print(f"[nicks dev] Council review of the accumulated change {integ['base'][:12]}..{integ['head'][:12]} "
@@ -1208,7 +1231,7 @@ def build_parser() -> argparse.ArgumentParser:
     cf = sub.add_parser("config", help="show or set persistent policy defaults")
     cfs = cf.add_subparsers(dest="action", required=True)
     cshow = cfs.add_parser("show"); cshow.set_defaults(func=cmd_config)
-    cset = cfs.add_parser("set"); cset.add_argument("key", choices=["subscriptions", "mode"]); cset.add_argument("value"); cset.set_defaults(func=cmd_config)
+    cset = cfs.add_parser("set"); cset.add_argument("key", choices=["subscriptions", "mode", "high-usage-models"]); cset.add_argument("value"); cset.set_defaults(func=cmd_config)
 
     r = sub.add_parser("review", help="run independent blind reviews of a diff and write an arbiter packet")
     r.add_argument("base_pos", nargs="?", metavar="BASE", help="base ref (same as --base)")
@@ -1262,6 +1285,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "automatically); default: $NICKS_HOME")
     sx.add_argument("--all", action="store_true", help="also include runs that have not concluded")
     sx.add_argument("--json", action="store_true", help="machine-readable output")
+    sx.add_argument("--context", action="store_true",
+                    help="context transmission per stage and workflow: bytes sent, largest request, repetition, "
+                         "provider-reported tokens")
+    sx.add_argument("--id", action="append", metavar="JOB_OR_PLAN", help="with --context: only these workflows")
     sx.set_defaults(func=cmd_stats)
 
     pk = sub.add_parser("packet", help="print the path (or content) of a job's arbiter packet")
