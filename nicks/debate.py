@@ -955,6 +955,7 @@ class Debate:
         return update, "", standalone + supplement
 
     def _evil_fresh(self, state: dict, evs: list[dict], fresh: bool, error: str | None) -> tuple[str, str]:
+        from .requirements_context import planning_context
         protocol = PROTOCOL.format(opp="Architect Nick", chips=state["chips_start"], min=MIN_STAKE, max=MAX_STAKE,
                                    resp=SHOWDOWN_RESPONSES, bmin=BLOCKING_MIN_STAKE, claims=state["max_claims"],
                                    reattacks=state.get("max_reattacks", 0))
@@ -975,7 +976,7 @@ class Debate:
                     "\n".join(f"--- turn by {NAMES[e['actor']]} ---\n" +
                               (self.root / e["data"]["files"][0]["path"]).read_text(encoding="utf-8")[-6000:]
                               for e in turns)
-            prompt = EVIL_OPENING.format(priorities=PRIORITIES, protocol=protocol, b=b, request=self.plan["request"],
+            prompt = EVIL_OPENING.format(priorities=PRIORITIES, protocol=protocol, b=b, request=planning_context(self.plan),
                                          v=len(state["versions"]), hash=v["sha256"], manifest=manifest,
                                          sources=listed, state=state_text(state, "evil")) + history
             return prompt, _inline_sources(sources)
@@ -1004,6 +1005,7 @@ class Debate:
         cumulative diff from v1 (which shows every removed v1 line), the debate record (as evidence) and the sources
         (paths for a tool-using Evil, inline for a tool-less engine). It names no known defect."""
         import difflib
+        from .requirements_context import planning_context
         r = state["reattack_log"][-1]
         ver = lambda i: (self.root / state["versions"][i - 1]["file"]).read_text(encoding="utf-8")
         diff = "\n".join(difflib.unified_diff(ver(1).splitlines(), manifest.splitlines(), "v1", f"v{r['to']}",
@@ -1035,7 +1037,7 @@ class Debate:
         listed, sources = self._sources(manifest)
         return REATTACK_OPENING.format(cycle=r["cycle"], max=state["max_reattacks"], to=r["to"], frm=r["from"],
                                        protocol=protocol, chips=state["chips"]["evil"], min=MIN_STAKE,
-                                       b=__import__("secrets").token_hex(6), request=self.plan["request"],
+                                       b=__import__("secrets").token_hex(6), request=planning_context(self.plan),
                                        hash=current(state)["sha256"], manifest=manifest, diff=diff or "(no textual change)",
                                        concerns="\n".join(concerns) or "(none)",
                                        assumptions="\n".join(assumptions) or "(no revision)",

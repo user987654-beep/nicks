@@ -41,13 +41,13 @@ by evidence instead of opinion. Do not write review commentary; write tests.
 
 Your working directory is a disposable copy of the repository at the plan's base commit: the feature is NOT implemented
 yet. You may read everything and run commands (no network). Write files ONLY under `{adv}/`:
-- `{adv}/contract/test_<topic>.py`: tests of UNAMBIGUOUS requirements stated by the user's request or of existing
+- `{adv}/contract/test_<topic>.py`: tests of UNAMBIGUOUS requirements stated by the user's request or approved specification, or of existing
   behaviour that must not regress. Implementers will see these.
 - `{adv}/holdout/test_<topic>.py`: adversarial edge cases that a careless implementation would get wrong. Implementers
   will NOT see these; they run against the finished implementation.
 - `{adv}/manifest.json`: {{"tests": [{{"id": "<file stem>.<TestClass>.<test_method>", "file": "<path under {adv}>",
   "category": "contract" or "holdout", "basis": "request" | "existing-behavior" | "ambiguous",
-  "quote": "<for basis=request: the exact words of the user's request that require this behaviour>",
+  "quote": "<for basis=request: exact words from the request or binding approved requirements that require this behaviour>",
   "targets": "<the incorrect implementation this test would catch>"}}]}}
 
 Rules:
@@ -57,7 +57,8 @@ Rules:
 - Python helper files are supported under {adv}/. Shared helpers are visible to implementers; keep holdout-only
   helpers inside holdout/ and never import them from contract tests. Importing a project module is allowed;
   real network access is blocked by the verification sandbox, including through project APIs.
-- basis=request needs a verbatim quote from the request. basis=existing-behavior tests MUST pass on this unmodified
+- basis=request needs a verbatim quote from the request or a binding approved requirement (not an assumption
+  or suggestion). basis=existing-behavior tests MUST pass on this unmodified
   copy (run them). Tests of the new feature will fail now; that is expected. If the request does not settle the
   expected behaviour, use basis=ambiguous and say why in `targets`: never invent requirements.
 - Run your tests from the repository root to check they load and behave as you intend: {run_hint}
@@ -233,10 +234,12 @@ def design(db, settings, plan: dict, log=lambda m: None, runner=None) -> dict:
                   "retained_artifacts": sorted(str(p) for p in root.glob("generation-*"))}
         _write_record(saved, record)
         return record
+    from .requirements_context import planning_context
+    requirements = planning_context(plan)
     _export(plan["repo"], plan["base_sha"], work)
     _, sources, included, _ = build_inputs(plan, settings)
     b = __import__("secrets").token_hex(6)
-    prompt = DESIGN_PROMPT.format(adv=ADV_DIR, run_hint=run_hint(plan), b=b, request=plan["request"],
+    prompt = DESIGN_PROMPT.format(adv=ADV_DIR, run_hint=run_hint(plan), b=b, request=requirements,
                                   manifest=json.dumps(plan["manifest"], indent=2, ensure_ascii=False), sources=sources)
     from .policy import RoleRunner
     if runner is None:
@@ -283,6 +286,7 @@ def design(db, settings, plan: dict, log=lambda m: None, runner=None) -> dict:
             break
         prompt = CORRECTION_PROMPT.format(adv=ADV_DIR, problems="\n".join(
             f"- {f}: {'; '.join(v['files'][f]['problems'])}" for f in mechanical))
+        prompt += '\nOriginal and approved requirements (same scope):\n' + planning_context(plan)
     _write_record(saved, record)  # durable before the caller updates SQLite
     return record
 
@@ -329,6 +333,9 @@ def _norm(s: str) -> str:
 def validate(plan: dict, files: dict, manifest: dict, settings) -> dict:
     """Engine-side validation of proposed tests (never trusts the designer). Per test: accepted (blocking), uncertain
     (run and reported, never a blocker) or rejected (preserved, never run later)."""
+    from .requirements_context import binding_texts
+    requirements = [_norm(text) for text in binding_texts(plan)]
+    supported_quote = lambda quote: isinstance(quote, str) and bool(_norm(quote)) and any(_norm(quote) in text for text in requirements)
     entries = {e.get("id"): e for e in (manifest.get("tests") or []) if isinstance(e, dict) and e.get("id")}
     out_files, tests = {}, {}
     runnable = []
@@ -388,7 +395,7 @@ def validate(plan: dict, files: dict, manifest: dict, settings) -> dict:
                "baseline": outcome, "baseline_tail": base_results["tails"].get(tid, "")[-600:]}
         if basis == "existing-behavior" and outcome != "ok":
             rec.update(status="rejected", why="claims existing behaviour but fails on the unmodified repository")
-        elif basis == "request" and (not e.get("quote") or _norm(e["quote"]) not in _norm(plan["request"])):
+        elif basis == "request" and not supported_quote(e.get('quote')):
             rec.update(status="uncertain", why="basis 'request' without a verbatim quote of the request: not a "
                                                "requirement until Claude resolves it")
         elif basis == "request" and cat == "contract" and outcome == "ok":
@@ -416,7 +423,7 @@ def validate(plan: dict, files: dict, manifest: dict, settings) -> dict:
                 frel = e.get("file") and (e["file"] if e["file"].startswith(ADV_DIR) else f"{ADV_DIR}/{e['file']}")
                 if frel == rel and e["id"] not in tests:
                     basis = e.get("basis") if e.get("basis") in BASES else "unknown"
-                    ok_quote = basis == "request" and e.get("quote") and _norm(e["quote"]) in _norm(plan["request"])
+                    ok_quote = basis == "request" and supported_quote(e.get('quote'))
                     tests[e["id"]] = {"file": rel, "category": info["category"], "basis": basis, "quote": e.get("quote"),
                                       "targets": e.get("targets"), "baseline": "load-error (feature not implemented)",
                                       "status": "accepted" if ok_quote else "uncertain",

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.12
+
+- Deliver one shared Delta requirements context across investigations, challenge,
+  deliberation and final ballots. New bindings avoid repeated request, verification
+  and diff bodies; historical bindings and receipts retain their original bytes.
+- Supply validated approved specifications to Plan Critic, Evil's planning debate
+  and re-attacks, and adversarial test generation and mechanical correction.
+- Accept contract-test quotes from binding approved requirements, including tests
+  importing planned modules. Assumptions, suggestions and unsupported quotes do
+  not become binding; pending intake cannot be treated as approved.
+- Freeze approved requirements before competing proposals dispatch; preserve them
+  through both isolated proposals, comparison, challenges, reconciliation, repair
+  and ratification without repeating completed model calls.
+- Publish offline regressions in `tests/test_release_v0412.py`. Provider limits,
+  personalities, independent ballots and consensus rules are unchanged.
+
 ## 0.4.11
 
 - Render repeated rework requirements by exact references across implementation,

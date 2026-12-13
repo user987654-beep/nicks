@@ -28,8 +28,14 @@ def approved(plan):
     detail = plan.get('detail') or {}
     accepted = detail.get('intake')
     if accepted:
+        if accepted.get('status') not in (None, 'accepted'):
+            raise dev.DevError('requirements intake has not been approved')
         return {'text': intake.specification(dict(accepted, status='accepted'), plan['request']),
                 'sha256': accepted['spec_id']}
+    inherited = detail.get('approved_specification')
+    if inherited is not None:
+        document(inherited)
+        return deepcopy(inherited)
     contract = detail.get('rework') or {}
     record = (contract.get('original_requirements') or {}).get('approved_specification')
     if record is not None:
@@ -106,9 +112,29 @@ def plan_context(plan, renderer):
     accepted = approved(plan)  # Validate even when the inherited record is rendered by the contract.
     request = original_request(plan)
     parts = ['Original user requirements (verbatim):\n' + renderer.text(request, 'original user requirements')]
-    if accepted and (plan.get('detail') or {}).get('intake'):
+    if accepted and (not contract or (plan.get('detail') or {}).get('intake')):
         parts += ['Approved feature specification SHA256: ' + accepted['sha256'],
                   renderer.json({'approved_specification': accepted}, 'approved requirements')]
     if contract:
         parts.append(rework.brief(contract, renderer=renderer))
     return '\n'.join(parts)
+
+
+def planning_context(plan):
+    """Validated context for fresh planning/competition calls; no inferred approvals."""
+    accepted = approved(plan)
+    if not accepted and not (plan.get('detail') or {}).get('rework'):
+        return plan['request']
+    return (NOTE + 'Approved requirements are binding. Assumptions remain unresolved, not requirements; '
+            'suggestions, unsupported claims and proposed implementations do not add obligations.\n'
+            + plan_context(plan, Renderer()))
+
+
+def binding_texts(plan):
+    """Quote sources, kept separate so a quote cannot bridge unrelated fields."""
+    texts = [original_request(plan)]
+    record = approved(plan)
+    if record:
+        spec = document(record)
+        texts.extend(item for key in intake.FIELDS if key != 'assumptions' for item in spec[key])
+    return texts

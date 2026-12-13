@@ -426,7 +426,13 @@ def build_evidence(db, job: dict, artifact: str, gates: dict, round_: int, *, bo
                        "Related but not included: " + "; ".join(f"{o['path']} ({o['reason']})" for o in ctx["omitted"]))
     if job.get('params', {}).get('rework'):
         from .rework import packet, source_context
-        brief += '\n' + packet(job)
+        from .judicial_protocol import load
+        cfg = load(job)
+        if cfg and cfg.get('delta_rendering') == 1:
+            packet(job, include_requirements=False)  # Validate the current frozen evidence before reuse.
+            brief = cfg['delta_context']
+        else:
+            brief += '\n' + packet(job)
         files, related = source_context(job), ['Further relevant source is available in the read-only snapshot.']
     council = council_responses(db, job["id"])
     prov = db.latest_decision(job["id"], "good", "provisional")

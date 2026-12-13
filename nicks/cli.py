@@ -1263,7 +1263,8 @@ def _dev_review(db, dev, plan: dict, task: str | None, as_json: bool, diagnostic
                       on_created=on_created,
                       metadata={'development': metadata(db, plan, task),
                                 'development_verification': dev.review_verification(db, plan, integ['head']),
-                                **({'rework': plan['detail']['rework']} if plan['detail'].get('rework') else {})})
+                                **({'rework': plan['detail']['rework'], 'rework_brief_rendering': 1}
+                                   if plan['detail'].get('rework') else {})})
 
 
 def _dev_debate(db, settings, plan: dict, args) -> int:

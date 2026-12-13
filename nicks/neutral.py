@@ -357,11 +357,11 @@ def frozen_neutral_prompt(job: dict, settings) -> tuple[str, list[str]]:
     return prompt, notes
 
 
-def build_neutral_prompt(job: dict, settings, *, template=None) -> tuple[str, list[str]]:
+def build_neutral_prompt(job: dict, settings, *, template=None, delta_context=None) -> tuple[str, list[str]]:
     """The blind prompt (diff + snapshot content only). Returns (prompt, notes)."""
     if job.get("params", {}).get("rework"):
         from .rework import investigation
-        return investigation(job), ["Scoped Delta investigation: full delta and relevant local context"]
+        return investigation(job, context=delta_context), ["Scoped Delta investigation: full delta and relevant local context"]
     head, base, brief, diff = _context(job)
     snap = Path(job["snapshot"]["snapshot_dir"])
     changed = [c for c in job["snapshot"].get("changed_files", []) if (snap / c).is_file()]

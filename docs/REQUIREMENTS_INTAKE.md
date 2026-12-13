@@ -106,3 +106,26 @@ verification obligation remains present. The approved JSON document is decoded
 only after checking its original SHA-256; original bytes, frozen contracts and
 existing receipts are retained unchanged. New delivery renderings are versioned
 so a pre-existing interrupted delivery keeps its original identity on resume.
+
+
+## Planning and competing proposals
+
+Plan Critic, Evil's planning debate (including fresh re-attacks), and the adversarial
+test designer receive the validated approved specification. A mechanical correction
+pass retains the same requirements. Pending intake is never promoted to approval.
+Contract tests may cite exact quotes from the original request or approved behavior,
+scope, constraints, acceptance examples, exclusions, decisions or terminology. This
+also applies when a test imports a module the plan has not implemented yet.
+Assumptions, suggestions and unsupported planner claims are not binding quote sources.
+
+Competing development freezes the request and approved specification before either
+proposal dispatches. Both isolated proposals and the bounded repair inherit those
+exact bytes and digest. Comparison, challenges, reconciliation and ratification read
+the same requirements in their stage packet, alongside the permitted story scope.
+Changed requirements cannot silently alter an in-progress competition. Completed
+results and historical packets are reused under their original bindings.
+
+New Delta judicial bindings render requirements once in the shared context; final
+ballot instructions reference that evidence instead of repeating it. Every distinct
+obligation, blocker, result and original response remains available. Old instruction
+bindings, manifests and delivery receipts are not rewritten during resume.

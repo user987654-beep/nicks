@@ -109,17 +109,22 @@ def bind(db, job, settings):
     # may be inherited through the shared blind-review template.
     # Change trusted templates before inserting untrusted source/evidence bytes.
     original = 'you have not seen, and will not see,\nany other review of it.'
+    delta_context = None
+    if job['params'].get('rework'):
+        from . import rework
+        delta_context = rework.judicial_context(job)
     good, _ = neutral.build_neutral_prompt(job, settings, template=neutral.NEUTRAL_TEMPLATE.replace(
-        original, "you have not seen any other judge's conclusions."))
+        original, "you have not seen any other judge's conclusions."), delta_context=delta_context)
     blind, _ = neutral.build_neutral_prompt(job, settings, template=neutral.NEUTRAL_TEMPLATE.replace(
-        original, 'you have not seen any other review in this blind stage.'))
+        original, 'you have not seen any other review in this blind stage.'), delta_context=delta_context)
     council = '\n\n'.join(text for _, _, text in evil.council_responses(db, job['id']))
     revision = subprocess.run(['git', '-C', str(Path(__file__).resolve().parent.parent),
                                'rev-parse', 'HEAD'], capture_output=True, text=True)
     instructions = dict(version=VERSION, roles=ROLES, replies=REPLIES, discussion=DISCUSSION, final=FINAL,
         good_investigation=ROLES['good']+'\n'+good+'\nCouncil evidence:\n'+council,
         evil_attack=ROLES['evil']+'\n'+evil.build_attack_prompt(job, template=evil.ATTACK_TEMPLATE.replace(
-            "seen, and will not see, any other reviewer's opinion.", "seen any other judge's opinion in this blind stage.")),
+            "seen, and will not see, any other reviewer's opinion.", "seen any other judge's opinion in this blind stage."),
+            delta_context=delta_context),
         neutral_review=ROLES['neutral']+'\n'+blind,
         challenge_template=evil.CHALLENGE_TEMPLATE, challenge_rules=evil._RULES,
         challenge_priorities=evil._PRIORITIES,
@@ -127,8 +132,9 @@ def bind(db, job, settings):
         source_sha256=sha256_bytes(Path(__file__).read_bytes()))
     if job['params'].get('rework'):
         from . import rework
-        instructions['delta_context'] = rework.packet(job)
-        instructions['delta_ballot_prefix'] = rework.ballot_instructions(job, {'gates':''})
+        instructions['delta_rendering'] = 1
+        instructions['delta_context'] = delta_context
+        instructions['delta_ballot_prefix'] = rework.ballot_instructions(job, {'gates':''}, context_delivered=True)
     binding = {'instructions': instructions, 'sha256': digest(instructions)}
     params = dict(job['params'], judicial_protocol=binding)
     with db.tx():

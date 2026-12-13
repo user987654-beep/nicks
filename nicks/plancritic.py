@@ -105,9 +105,11 @@ def build_inputs(plan: dict, settings) -> tuple[str, str, list[str], list[str]]:
 
 
 def build_prompt(plan: dict, settings, tools: bool) -> tuple[str, dict]:
+    from .requirements_context import planning_context
+    requirements = planning_context(plan)
     listing, sources, included, omitted = build_inputs(plan, settings)
     b = secrets.token_hex(6)
-    prompt = CRITIC_PROMPT.format(tools=LUNA_TOOLS if tools else TOOLLESS, b=b, request=plan["request"],
+    prompt = CRITIC_PROMPT.format(tools=LUNA_TOOLS if tools else TOOLLESS, b=b, request=requirements,
                                   manifest=json.dumps(plan["manifest"], indent=2, ensure_ascii=False),
                                   base=plan["base_sha"][:12], listing=listing, sources=sources)
     return prompt, {"included": included, "omitted": omitted, "boundary": b}

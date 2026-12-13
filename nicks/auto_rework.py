@@ -469,10 +469,7 @@ def _review(db, settings, plan, cycle, wt, log, *, frozen=None):
             shutil.rmtree(jd)
         snap = capture(str(wt), jd, base=c['parent']['head'], head=cycle['head'], merge_base=False,
                        max_diff_bytes=settings.max_diff_bytes)
-        from .requirements_context import NOTE, Renderer, frozen_view
-        renderer = Renderer()
-        brief = (NOTE + rework.brief(c, renderer=renderer) + '\nFrozen requirements:\n'
-                 + renderer.json(frozen_view(frozen, c), 'frozen requirements'))
+        brief = rework.review_brief(c, frozen)
         prompt = build_prompt(snap, Path(snap['diff_path']).read_text(), brief,
                               inline_limit=settings.council_inline_bytes,
                               context_bytes=settings.review_context_bytes, context_file_bytes=settings.review_context_file_bytes,

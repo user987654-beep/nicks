@@ -157,13 +157,13 @@ def _context(job: dict) -> tuple[str, str, str, str]:
     return head, base, brief_txt, diff
 
 
-def build_attack_prompt(job: dict, *, template=None) -> str:
+def build_attack_prompt(job: dict, *, template=None, delta_context=None) -> str:
     from .judicial_protocol import load
     if (cfg := load(job)):
         return cfg['evil_attack']
     if job.get("params", {}).get("rework"):
         from .rework import investigation
-        return "You are Evil Nick. Challenge the closure claims adversarially within the defined delta scope.\n" + investigation(job)
+        return "You are Evil Nick. Challenge the closure claims adversarially within the defined delta scope.\n" + investigation(job, context=delta_context)
     head, base, brief, diff = _context(job)
     return (template or ATTACK_TEMPLATE).format(rules=_RULES, priorities=_PRIORITIES, head_desc=head, base_desc=base,
                                   brief=brief, diff=diff, b=_boundary(diff, brief))
@@ -200,7 +200,7 @@ def build_challenge_prompt(db, job: dict, provisional: dict) -> str:
     originals = ''
     if cfg:
         if job['params'].get('rework'):
-            brief += '\n'+cfg['delta_context']
+            brief = cfg['delta_context'] if cfg.get('delta_rendering') == 1 else brief + '\n'+cfg['delta_context']
         for member, stage in [('good', 'investigation'), ('neutral', 'review')]:
             run = db.latest_ok_run(job['id'], stage, member=member)
             if not run:

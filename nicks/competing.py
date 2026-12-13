@@ -100,6 +100,14 @@ def _settings(settings, engine=None):
     return s
 
 
+def _requirements(parent):
+    from .requirements_context import approved
+    try:
+        return {'request': parent['request'], 'approved_specification': approved(parent)}
+    except (ValueError, OSError) as exc:
+        raise dev.DevError('competing requirements cannot be verified: ' + str(exc)) from exc
+
+
 def _proposal(parent, task, settings, root, record, name, repo, base, correction=''):
     out = root / name
     out.mkdir(exist_ok=True)
@@ -119,8 +127,17 @@ def _proposal(parent, task, settings, root, record, name, repo, base, correction
             manifest['tasks'] = [spec]
             manifest['stories'] = [s for s in manifest['stories'] if s['id'] == spec['story']]
             child = dev.create_plan(db, settings, str(repo), parent['request'], manifest, base=base, directory=out)
+            approved = (record.get('requirements') or {}).get('approved_specification')
+            if approved is not None:
+                db.set_dev_plan(child['id'], detail=dict(child['detail'], approved_specification=deepcopy(approved)))
+                child = db.dev_plan(child['id'])
             _write(out / 'inherited-planning.json', {'parent': parent['id'], 'baseline': base,
                    'original_spec_sha256': record['spec_sha256'], 'parent_manifest_sha256': record['manifest_sha256']})
+        if 'requirements' in record:
+            from .requirements_context import approved
+            if (child['request'] != record['requirements']['request']
+                    or approved(child) != record['requirements']['approved_specification']):
+                raise dev.DevError('proposal approved requirements differ from the frozen competition')
         attempts = db.dev_attempts(child['id'])
         state = db.dev_tasks(child['id'])[0]
         if not attempts:
@@ -417,6 +434,12 @@ def _review_packet(root, name, parent, task, record, responses=(), *, repair=Non
     These contributions are not blind post-implementation reviews or judicial votes.
     """
     info = _read(root / 'comparison/index.json')
+    requirements = parent['request']
+    if 'requirements' in record:
+        from .requirements_context import planning_context
+        if _requirements(parent) != record['requirements']:
+            raise dev.DevError('the frozen competing requirements changed')
+        requirements = planning_context(parent)
     path = root / 'review-packets' / name / 'packet.md'
     labels = [label for label, _ in responses]
     coverage = {
@@ -460,7 +483,7 @@ def _review_packet(root, name, parent, task, record, responses=(), *, repair=Non
             'Integration may explicitly reuse worker checks on the exact same tree; an absent separate integration '
             'run is not an invented pass. Use the repair revision and delta for ratification, preserve earlier '
             'failures as historical evidence, and distinguish contract-backed blockers from optional improvements.\n\n'
-            'Original request:\n' + parent['request'] + '\n\nManifest, coverage and permitted verification:\n'
+            'Original request:\n' + requirements + '\n\nManifest, coverage and permitted verification:\n'
             + json.dumps(coverage, indent=2, sort_keys=True) + '\n')
     for label, raw in responses:
         text += (f"\n<<<NICK {label} BEGIN model={engine_of(record)['model']} sha256={dev._sha(raw)}>>>\n"
@@ -522,6 +545,7 @@ def run(db, settings, plan_id, task_id=None, max_seconds=None, *, reviewer=None)
                 raise dev.PlanError('V1 permits only one competing story per plan')
             task = next(t for t in tasks if t['task_id'] == record['task'])
         else:
+            requirements = _requirements(parent)  # Before changing task state or dispatching either proposal.
             if not task or task not in dev.ready_tasks(db, parent['id']):
                 raise dev.PlanError('select one ready bounded task')
             if task['spec'].get('microtask') or sum(t['spec']['story'] == task['spec']['story'] for t in tasks) != 1:
@@ -533,6 +557,7 @@ def run(db, settings, plan_id, task_id=None, max_seconds=None, *, reviewer=None)
             if budget <= 0:
                 raise dev.PlanError('competing implementation budget must be positive')
             record = {'status': 'running', 'task': task['task_id'], 'baseline': base, 'engine': engine,
+                      'requirements': requirements,
                       'spec_sha256': dev._sha(json.dumps(task['spec'], sort_keys=True)),
                       'manifest_sha256': parent['manifest_sha256'], 'labels': dict(zip(('P', 'Q'), names)),
                       'started': time.time(), 'deadline': time.time() + budget}
@@ -542,6 +567,9 @@ def run(db, settings, plan_id, task_id=None, max_seconds=None, *, reviewer=None)
             raise dev.DevError('the frozen competing story changed')
         if record['status'] in ('integrated', 'incomplete'):
             return record
+        current_requirements = _requirements(parent)
+        if 'requirements' in record and record['requirements'] != current_requirements:
+            raise dev.DevError('the frozen competing requirements changed')
         db.set_dev_plan(parent['id'], detail=dict(parent.get('detail') or {}, competition={'status': 'running', 'record': str(root / 'record.json')}))
         if task['status'] == 'pending':
             db.set_dev_task(parent['id'], task['task_id'], 'competing')
@@ -563,8 +591,10 @@ def run(db, settings, plan_id, task_id=None, max_seconds=None, *, reviewer=None)
                           'Passing local verification is evidence, not proof of correctness or superiority. '
                           'Do not prefer a proposal merely because it differs or has more tests. Inspect both anonymized '
                           'proposals P and Q, their patches and index.json. No hidden evaluator results are available. '
-                          'Do not edit code.\nOriginal request:\n' + parent['request'] + '\nFrozen story:\n' +
-                          json.dumps(task['spec']) + '\n' + protocol)
+                          'Do not edit code.\n' +
+                          ('Read the original and approved requirements and frozen story in the supplied PACKET.\n'
+                           if 'requirements' in record else 'Original request:\n' + parent['request'] + '\nFrozen story:\n'
+                           + json.dumps(task['spec']) + '\n') + protocol)
                 view = _review_packet(root, 'comparison-review', parent, task, record)
                 comparison, comp = _call(root, record, 'comparison-review', common + '\nPACKET: ' + str(view)
                                          + '\nGive substantive findings for both proposals; no selection yet.',

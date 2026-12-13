@@ -4,7 +4,7 @@
 
 Council of Nicks builds and reviews software with independent AI agents, automated verification, and a three-judge verdict.
 
-Version 0.4.11 removes repeated rework context from implementation and review prompts while retaining every distinct obligation. Approved clarifications reach initial workers and manually authorized rework as well as automatic corrections. Explicit update commands can retry failures immediately, `--force` refreshes the version lookup, and update JSON reflects the installed result.
+Version 0.4.12 keeps approved requirements consistent through planning, adversarial tests and competing implementations. Delta Nickquisition delivers one shared requirements context while preserving independent judgments, exact evidence and historical recovery.
 
 Run every workflow—guided, unattended delivery, rework, and competing implementations—from Claude Code, Codex CLI or Google Antigravity. Choose any combination of your Claude, ChatGPT/Codex and Google Antigravity subscriptions independently of the host.
 
@@ -90,7 +90,7 @@ unsupported installations, and the [changelog](CHANGELOG.md) for release notes.
 The release includes self-contained offline regressions. Run them from the checkout:
 
 ```sh
-NICKS_NO_UPDATE_CHECK=1 python3 -m unittest discover -s tests -p test_release_v0411.py -v
+NICKS_NO_UPDATE_CHECK=1 python3 -m unittest discover -s tests -p test_release_v0412.py -v
 ```
 
 In Claude Code, start with `/nicks dev "Describe the feature"`. In Codex CLI, use the installed `nicks` skill. The underlying CLI is the same:
