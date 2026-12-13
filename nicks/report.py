@@ -253,7 +253,8 @@ def collect(db, ref: str) -> dict:
         rows = invocations(db, [obj["id"]])
         return {"kind": "job", "root": root, "job": jd, "reviews": [jd], "invocations": rows, "host": [],
                 "launch": None, "title": obj["id"]}
-    plan = obj
+    from .dev import plan_view
+    plan = plan_view(db, obj)
     detail = plan.get("detail") or {}
     review_ids = plan_review_jobs(db, plan)
     reviews = [collect_job(db, db.get_job(j), root) for j in review_ids]

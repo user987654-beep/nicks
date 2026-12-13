@@ -98,6 +98,15 @@ NICKS_HOME=/path/from/engine_state nicks dev rework PLAN --from REJECTED_JOB --m
 
 Each rework returns its own state and IDs. Use those for inspection and any separately authorized next cycle. A completed workflow can end in REJECT; completion is not approval.
 
+Amending an approved plan invalidates its current approval. After executing the new tasks,
+review the current plan again; historical verdicts remain available for the revision they judged.
+Status, reports and recovery distinguish that history from approval of the current work.
+
+Evidence delivery preserves original bytes and uses verified references for duplicate content.
+Small mandatory documents share pages, and each judge uses inline delivery when its reachable
+providers can accept the complete request. Larger requests retain paged delivery and resumable
+receipts; an interrupted review keeps its frozen delivery contract.
+
 For new development plans, `dev_auto_rework_limit` defaults to `1`. Set it to `0` in
 configuration or use `nicks dev plan ... --auto-rework-limit 0`
 (`dev deliver` accepts the same option). Each task and the final plan review have separate

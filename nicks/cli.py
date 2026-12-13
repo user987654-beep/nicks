@@ -272,11 +272,24 @@ def _dev_council(settings) -> tuple[list[str], list, object]:
     return kinds, [available[k] for k in dict.fromkeys(kinds)], CouncilRunner(make_runner(settings), settings)
 
 
-def _admit_review_prompt(snap, prompt, brief, settings, routes):
+def _admit_review_prompt(snap, prompt, brief, settings, routes, *, slot_kinds=None, strict=False):
     # The optional tool-less context index can exceed Codex's input limit on
     # large repositories. Native Codex reviewers already have the entire frozen
     # snapshot: use that existing path, without truncating the diff or brief.
     from .request_context import check, RUNNER_RESERVE
+    from .policy import allows
+    specs = settings.council_subscription or {}
+    if strict:
+        from .subscription import role_of
+        kinds = set(slot_kinds or ())
+        routes = [r for r in routes if r.multi and role_of(r, settings) in kinds]
+        native_policy = bool(kinds) and all(specs.get(k, {}).get('provider') == 'codex' for k in kinds)
+    else:
+        # Non-strict Hybrid slots may fall back to free tool-less routes. In
+        # Restricted mode all authorized subscription roles remain reachable,
+        # including roles whose login/discovery is temporarily unavailable.
+        reachable = [v for v in specs.values() if allows(settings, v.get('provider'))]
+        native_policy = settings.restricted and bool(reachable) and all(v.get('provider') == 'codex' for v in reachable)
     def check_review_request(value):
         # Use the leaf runner's serialized budget, including configured model
         # arguments and room for the command it constructs at dispatch.
@@ -291,7 +304,7 @@ def _admit_review_prompt(snap, prompt, brief, settings, routes):
         oversized = False
     except ValueError:
         oversized = True
-    if (oversized and settings.restricted and routes
+    if (oversized and native_policy and routes
             and all(r.kind == 'codex' and r.tools for r in routes)):
         (Path(snap['diff_path']).parent / 'original-inline-prompt.txt').write_text(prompt, encoding='utf-8')
         prompt = build_prompt(snap, Path(snap['diff_path']).read_text(encoding='utf-8'), brief,
@@ -342,7 +355,7 @@ def cmd_review(args, settings=None, metadata=None, development=False, on_created
                           inline_limit=settings.council_inline_bytes, context_bytes=settings.review_context_bytes,
                           context_file_bytes=settings.review_context_file_bytes,
                           context_exclude=settings.review_context_exclude)
-    prompt = _admit_review_prompt(snap, prompt, args.brief, settings, routes)
+    prompt = _admit_review_prompt(snap, prompt, args.brief, settings, routes, slot_kinds=kinds, strict=strict)
     print(f"[nicks] Council composition: {', '.join(kinds)}", file=sys.stderr)
     create_job(db, snap, prompt, settings, {**(metadata or {}), "brief": args.brief, "routes_filter": args.route or None,
                                             "slot_kinds": kinds, "hybrid": settings.hybrid_council,

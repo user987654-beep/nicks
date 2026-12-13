@@ -250,7 +250,9 @@ class ReviewExecutor:
             if sha256_bytes(original.encode()) != snap['prompt_sha256']:
                 raise RuntimeError('review prompt integrity failure before admission recovery')
             prompt = _admit_review_prompt(snap, original, job['params'].get('brief'), self.s,
-                                          list(self.router.routes.values()))
+                                          list(self.router.routes.values()),
+                                          slot_kinds=job['params'].get('slot_kinds'),
+                                          strict=bool(job['params'].get('strict_composition')))
             if prompt == original:
                 return job
             (directory/'pre-admission-prompt.txt').write_text(original, encoding='utf-8')
@@ -279,6 +281,16 @@ class ReviewExecutor:
             from .policy import restore, route_allowed
             restore(self.s, job["params"].get("execution_policy"))
             self.router.routes = {rid: r for rid, r in self.router.routes.items() if route_allowed(self.s, r)}
+            # Admission repair consumes the frozen diff again and native fallback
+            # delegates source inspection to the snapshot. Verify both before repair
+            # or inference, including recovery of an interrupted prompt installation.
+            snap = job['snapshot']
+            if (snap.get('diff_sha256') and
+                    sha256_bytes(Path(snap['diff_path']).read_bytes()) != snap['diff_sha256']):
+                raise RuntimeError('review diff integrity failure: recorded hash differs')
+            if (snap.get('snapshot_digest') and
+                    tree_digest(Path(snap['snapshot_dir'])) != snap['snapshot_digest']):
+                raise RuntimeError('review snapshot integrity failure: recorded hash differs')
             job = self._recover_admission_prompt(job)
             snap = job["snapshot"]
             prompt = (job_dir(job_id) / "prompt.txt").read_text(encoding="utf-8")
@@ -527,7 +539,18 @@ class ReviewExecutor:
                     while time.time() < wake and not self.stop.is_set():
                         time.sleep(0.5)
                     continue
-                if self.router.busy(exclude - only_running):
+                # Selection and this check are separated by a lock boundary.
+                # A finishing worker may have released capacity in between: retry
+                # with fresh exclusions/budgets instead of declaring exhaustion.
+                with self.state_lock:
+                    fresh_exclude, _, fresh_running = self._job_exclusions_detail(job_id, slot)
+                    available = any(self.router.candidates(fresh_exclude, self.need_context, pool)
+                                    for name, pool, _ in self._chain(job_id, slot)
+                                    if (free_window if name == 'free' else sub_window) is not None)
+                    busy = self.router.busy(fresh_exclude - fresh_running)
+                if available:
+                    continue
+                if busy:
                     # Other slots hold the remaining routes; if one of them fails it may become usable here.
                     time.sleep(0.5)
                     continue

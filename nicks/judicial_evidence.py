@@ -96,6 +96,11 @@ def round_entries(db, job, rnd):
                 for entry in entries:
                     if entry['label'] == part[1]:
                         entry['required'] = False  # same original, only boundary framing differs
+            elif raw in part[3].encode('utf-8'):
+                # Good's assessment can include its independently attributed
+                # investigation verbatim. Keep the raw archive requestable while
+                # delivering its exact bytes once in that complete assessment.
+                entries[-1]['required'] = False
     entries.append({'label':parts[8][1]+' (legacy jobs retained only output tails)', 'data':parts[8][3].encode()})
     if len(parts) == 10:
         # Corrections retain prior findings as history. They must reach every
@@ -118,7 +123,7 @@ def round_entries(db, job, rnd):
     return entries
 
 
-def attach(db, job, rnd):
+def attach(db, job, rnd, *, per_judge=False):
     existing=bundle_row(db,job['id'],rnd['round'])
     if existing: return existing
     path=Path(rnd['evidence_path']).parent/'bundle-v2'
@@ -129,7 +134,8 @@ def attach(db, job, rnd):
     except (ValueError,OSError,KeyError) as exc:
         error='INCOMPLETE evidence packaging: '+str(exc)
     row=dict(job_id=job['id'],round=rnd['round'],artifact=rnd['artifact'],manifest_path=str(path/'manifest.json'),
-             manifest_sha256=root_hash,source_sha256=rnd['evidence_sha256'],delivery_version=2,error=error)
+             manifest_sha256=root_hash,source_sha256=rnd['evidence_sha256'],
+             delivery_version=3 if per_judge else 2,error=error)
     db.execute('INSERT INTO nq_evidence_bundles ('+', '.join(row)+') VALUES ('+', '.join('?' for _ in row)+')',tuple(row.values()))
     return row
 
@@ -184,12 +190,82 @@ def deliberation_purpose(rnd, member, own_review=None, *, job=None):
     return purpose
 
 
+def inline_deliberation_prompt(db, job, rnd, member, own_review=None):
+    """The complete mandatory originals, with their lossless framing and index.
+
+    v3 adds per-judge inline delivery; existing v1/v2 receipt contracts stay fixed.
+    No source is summarized, and optional originals remain explicitly indexed.
+    """
+    row = bundle_row(db, job['id'], rnd['round'])
+    manifest = validate_bundle(db, job, rnd)
+    root = Path(row['manifest_path']).parent
+    # Include every indexed original, including optional archives. The first
+    # document is their synthetic mandatory stream, not another original.
+    # Contained originals refer to exact bytes in a larger delivered original;
+    # no replacement or normalization is ever applied to evidence bodies.
+    entries, index = [], []
+    aggregate_label = 'Complete changed UTF-8 and decoded source views'
+    originals = manifest['documents'][1:]
+    views = []
+    for doc in originals:
+        if doc['label'].startswith('Reviewed source: '):
+            raw = (root/'sources'/doc['sha256']).read_bytes()
+            views.extend(e['data'] for e in source_entries(doc['label'][len('Reviewed source: '):], raw)
+                         if e['label'].startswith(('UTF-8 source view:', 'Decoded source view:')))
+    # Process the generated aggregate last. Its alternate headers are distinct
+    # bytes, but its source payloads are already in the archived evidence.
+    documents = sorted(originals, key=lambda d: (d['label'] == aggregate_label, -d['size_bytes'], d['id']))
+    for doc in documents:
+        raw = (root/'sources'/doc['sha256']).read_bytes()
+        chunks = [raw]
+        if doc['label'] == aggregate_label and raw == b''.join(views):
+            chunks = []
+            for view in views:
+                header, separator, body = view.partition(b'\n')
+                payload = body.rstrip(b'\r\n')
+                # This is lossless segmentation, not editing: even all trailing
+                # source bytes remain in the final segment and its reconstruction.
+                chunks.extend((header+separator, payload, body[len(payload):]))
+        segments = []
+        for chunk in chunks:
+            if not chunk:
+                continue
+            carrier = next((e for e in entries if chunk in e['data']), None)
+            if carrier is None:
+                carrier = {'label': doc['label'], 'data': chunk}
+                entries.append(carrier)
+            segments.append(dict(carrier_sha256=sha256_bytes(carrier['data']),
+                                 offset=carrier['data'].find(chunk), bytes=len(chunk)))
+        index.append(dict(document=doc['id'], label=doc['label'], sha256=doc['sha256'],
+                          original_bytes=len(raw), segments=segments))
+    entries.insert(0, {'label': 'Original archive index; offsets address original bytes before any base64 encoding',
+                       'data': json.dumps(index, ensure_ascii=False, sort_keys=True).encode()})
+    material = pack_required(entries)[0]['data'].decode('utf-8')
+    return (deliberation_purpose(rnd, member, own_review, job=job) +
+            '\n\n=== COMPLETE FROZEN EVIDENCE '+row['manifest_sha256']+' START ===\n'+material+
+            '\n=== COMPLETE FROZEN EVIDENCE END ===')
+
+
+def inline_deliberation(db, job, rnd, member, runner, provider, model, own_review=None):
+    row = bundle_row(db, job['id'], rnd['round'])
+    if not row or row['delivery_version'] != 3 or not job.get('params', {}).get('judicial_protocol'):
+        return None
+    scope = delivery.digest((provider+':'+str(model)).encode())[:16]
+    store = Path(rnd['evidence_path']).parent/'delivery'/member/scope
+    if (store/'steps').exists() or (store/'identity.json').exists():
+        return None  # accepted or uncertain paged work always resumes its original mode
+    prompt = inline_deliberation_prompt(db, job, rnd, member, own_review)
+    from .request_context import execution_limit
+    with execution_limit(delivery.frozen_limit(store, delivery.reachable_providers(runner, provider))):
+        return prompt if delivery.fits_execution_budget(prompt) else None
+
+
 def deliberation(db,job,rnd,member,runner,provider,model,out,timeout,own_review=None, *, purpose=None):
     from .evil import EvilResult
     row=bundle_row(db,job['id'],rnd['round'])
     try:
         validate_bundle(db,job,rnd)
-        if row['delivery_version'] != 2:
+        if row['delivery_version'] not in (2, 3):
             raise ValueError('historical delivery bundles are read-only')
         if purpose is None:
             purpose=deliberation_purpose(rnd,member,own_review,job=job)
@@ -224,7 +300,13 @@ def ballot_delivery(db,job,rnd,member,delib, *, final=None):
                 delib['stage'] != f"nq{rnd['round']}-deliberation" or delib['status'] != 'ok'):
             raise ValueError('deliberation is not attributed to this member/round')
         own = replacement_review(db, job, rnd, member, delib)
-        if row:
+        if row and row['delivery_version'] == 3 and not (Path(delib['dir'])/'delivery-ref.json').exists():
+            expected = inline_deliberation_prompt(db, job, rnd, member, own)
+            actual = (Path(delib['dir'])/'prompt.txt').read_bytes()
+            if actual != expected.encode() or sha256_bytes(actual) != delib['prompt_sha256']:
+                raise ValueError('inline deliberation differs from complete frozen evidence')
+            return {'delivery_sha256': sha256_bytes(actual), 'manifest_sha256': row['manifest_sha256']}
+        elif row:
             expected = deliberation_purpose(rnd, member, own, job=job)
         else:
             evidence = Path(rnd['evidence_path']).read_bytes().decode('utf-8')
@@ -256,9 +338,9 @@ def ballot_delivery(db,job,rnd,member,delib, *, final=None):
     cp=Path(data['receipt']).resolve(); allowed=(Path(rnd['evidence_path']).parent/'delivery'/member).resolve()
     if not cp.is_relative_to(allowed):raise ValueError('judge receipt outside its private delivery directory')
     version=row['delivery_version']
-    if version not in (1, 2): raise ValueError('unknown delivery version')
+    if version not in (1, 2, 3): raise ValueError('unknown delivery version')
     scope=None
-    if version == 2:
+    if version >= 2:
         stage=f"nq{rnd['round']}-deliberation"
         matches=[run for run in db.adversary_runs(job['id'],stage,member=member)
                  if run['status']=='ok' and run['model']==delib['model']
@@ -267,8 +349,8 @@ def ballot_delivery(db,job,rnd,member,delib, *, final=None):
             raise ValueError('missing attributed deliberation purpose')
         scope=delivery.production_scope(job['id'],rnd['artifact'],rnd['round'],member,stage,matches[0]['prompt_sha256'])
     hash_=delivery.verify_receipt(ref,row['manifest_sha256'],rnd['artifact'],member,
-                                  (directory/'response.txt').read_bytes().decode('utf-8') if version == 2 else (directory/'response.txt').read_text(),delib['model'],
-                                  scope=scope if version == 2 else None, legacy=version == 1)
+                                  (directory/'response.txt').read_bytes().decode('utf-8') if version >= 2 else (directory/'response.txt').read_text(),delib['model'],
+                                  scope=scope if version >= 2 else None, legacy=version == 1)
     return {'delivery_sha256':hash_,'manifest_sha256':row['manifest_sha256']}
 
 
@@ -281,14 +363,17 @@ def final_response(db, job, rnd, member, runner, provider, model, timeout, purpo
     if '_ballot_recovery_deadline' in job:
         timeout = limit({'deadline': job['_ballot_recovery_deadline']}, timeout)
     prompt = purpose+'\n\n=== FINAL SHARED PEER PACKET '+row['sha256']+' START ===\n'+value['shared']+'\n=== FINAL SHARED PEER PACKET END ==='
-    # A scaled investigation remains scaled at final response. Inline finals use
-    # the identical shared text; role instructions/own notes stay outside it.
+    # Each judge may receive the identical shared packet inline if it fits all
+    # providers that judge can reach. Existing paged work keeps its original mode.
     from .request_context import execution_limit
     scope=delivery.digest((provider+':'+str(model)).encode())[:16]
     store=Path(rnd['evidence_path']).parent/'final-delivery'/member/scope
     limit = delivery.frozen_limit(store, delivery.reachable_providers(runner, provider))
+    bundle = bundle_row(db, job['id'], rnd['round'])
     with execution_limit(limit):        # inline only if every provider this judge may reach accepts it whole
-        bounded = bool(bundle_row(db,job['id'],rnd['round'])) or not delivery.fits_execution_budget(prompt)
+        bounded = (bool(bundle and bundle['delivery_version'] < 3) or
+                   (store/'steps').exists() or (store/'identity.json').exists() or
+                   not delivery.fits_execution_budget(prompt))
     if not bounded:
         return nq._execute(db, job, member, f"nq{rnd['round']}-vote", prompt, runner, provider, model, timeout)
     run = _new_run(db, job['id'], f"nq{rnd['round']}-vote", runner.version()+' (bounded subscription)',
@@ -343,6 +428,9 @@ def final_delivery(db, job, rnd, member, run):
         expected = (purpose+'\n\n').encode()+marker
         if prompt != expected or sha256_bytes(prompt) != run['prompt_sha256']:
             raise ValueError('final response did not receive the frozen shared peer packet')
+        bundle = bundle_row(db, job['id'], rnd['round'])
+        if bundle and bundle['delivery_version'] == 3:
+            return {'delivery_sha256': sha256_bytes(prompt), 'manifest_sha256': row['manifest_sha256']}
         return {}
     if run['prompt_sha256'] != sha256_bytes(purpose.encode()):
         raise ValueError('final purpose differs from frozen instructions')

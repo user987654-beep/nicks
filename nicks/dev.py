@@ -601,6 +601,13 @@ def amend_plan(db, settings, plan_id: str, replace: str | None, fragment: dict, 
                     spec = dict(row["spec"], depends_on=[d for d in row["spec"]["depends_on"] if d != replace] + new_ids)
                     db.execute("UPDATE dev_tasks SET spec=? WHERE plan_id=? AND task_id=?",
                                (json.dumps(spec), plan["id"], tid))
+        current = db.dev_plan(plan['id'])
+        if current.get('review_job'):
+            detail = dict(current.get('detail') or {})
+            detail['review_invalidated'] = {'job': current['review_job'], 'reason': 'plan amended'}
+            db.set_dev_plan(plan['id'], status='planned', detail=detail)
+            current = plan_view(db, db.dev_plan(plan['id']))
+            db.set_dev_plan(plan['id'], detail=current['detail'])
     with open(log_path, "a") as f:
         f.write(json.dumps({"t": time.time(), "replace": replace, "reason": reason, "depth": depth,
                             "tasks": fragment["tasks"]}) + "\n")
@@ -1174,6 +1181,10 @@ def plan_lock(plan: dict):
 def recover(db, plan_id: str, log=_log) -> int:
     """We hold the plan lock, so any `running` attempt belongs to a process that died: mark it interrupted
     (an infrastructure failure; its worktree is never reused) and make its task runnable again."""
+    original = db.dev_plan(plan_id)
+    current = plan_view(db, original)
+    if current != original:
+        db.set_dev_plan(plan_id, status=current['status'], detail=current['detail'])
     n = 0
     for a in db.dev_attempts(plan_id):
         if a["status"] == "running":
@@ -1617,9 +1628,35 @@ def waiting_on(db, plan_id: str) -> dict[str, list[str]]:
     return {tid: bad(tid) for tid, t in tasks.items() if t["status"] == "pending" and bad(tid)}
 
 
+def plan_view(db, plan: dict) -> dict:
+    """Current approval state; retain the historical judgment without approving changed work."""
+    detail = plan.get('detail') or {}
+    verdict = detail.get('verdict') or {}
+    if plan.get('status') != 'complete' and verdict.get('verdict') != 'APPROVED':
+        return plan
+    job = db.get_job(plan['review_job']) if plan.get('review_job') else None
+    from .nickquisition import current_round
+    rnd = current_round(db, job['id']) if job else None
+    live = [t for t in db.dev_tasks(plan['id']) if t['status'] != 'superseded']
+    integration = detail.get('integration')
+    stale = (not job or job['snapshot'].get('head_commit') != plan.get('head')
+             or not live or any(t['status'] != 'verified' for t in live)
+             or (detail.get('review_invalidated') or {}).get('job') == plan.get('review_job')
+             or verdict.get('job') != plan.get('review_job')
+             or not rnd or rnd['round'] != verdict.get('round')
+             or (integration and (not integration.get('passed') or integration.get('head') != plan.get('head'))))
+    if not stale:
+        return plan
+    saved = dict(verdict, verdict='INCOMPLETE',
+                 verdict_as_recorded=verdict.get('verdict_as_recorded', verdict.get('verdict')),
+                 invalidated='approval does not cover the current plan state')
+    return dict(plan, status='stale-review' if plan.get('status') == 'complete' else plan['status'],
+                detail=dict(detail, verdict=saved))
+
+
 def plan_status(db, plan_id: str) -> str:
     """Derived from task states, except the post-implementation stages that are recorded on the plan."""
-    plan = db.dev_plan(plan_id)
+    plan = plan_view(db, db.dev_plan(plan_id))
     live = [t for t in db.dev_tasks(plan_id) if t["status"] != "superseded"]
     stored = plan.get("status") or "planned"
     if live and all(t["status"] == "verified" for t in live):
@@ -1749,6 +1786,8 @@ def integrate_task(db, settings, plan: dict, task: dict, log=_log) -> str:
                 db.set_dev_task(plan["id"], tid, "verified", None,
                                 result=dict(r, integration_commit=new, integrated_onto=head, integrated_at=time.time(),
                                             verified_at=time.time()))
+                current = plan_view(db, db.dev_plan(plan['id']))
+                db.set_dev_plan(plan['id'], status=current['status'], detail=current['detail'])
                 db.finish_dev_attempt(iid, status="verified", commit_sha=new, finished_at=time.time(), detail=detail)
             _crash_point("integration-after-journal")        # journal done, branch ref not: reconciled on resume
             g(gitdir, None, "branch", "-f", f"nicks/{plan['id']}/cumulative", new)
@@ -2086,7 +2125,8 @@ def _conclude_current(db, plan_ref):
     v = v or dict(round=rnd['round'], verdict=None, tally=None, report_path=None, json_path=None)
     status = VERDICT_STATUS.get(verdict, 'incomplete')
     live = [t for t in db.dev_tasks(plan['id']) if t['status'] != 'superseded']
-    if reviewed_head != plan.get("head") or not live or any(t['status'] != 'verified' for t in live):
+    if (reviewed_head != plan.get("head") or not live or any(t['status'] != 'verified' for t in live)
+            or (plan.get('detail', {}).get('review_invalidated') or {}).get('job') == job_id):
         status = "stale-review"                # the plan changed after the review: judge the current state again
         verdict = 'INCOMPLETE'
     integration = (plan.get('detail') or {}).get('integration')
@@ -2126,6 +2166,7 @@ def status_report(db, plan_ref: str | None = None) -> str:
     plan = db.dev_plan(plan_ref) if plan_ref else db.latest_dev_plan()
     if not plan:
         raise DevError("no development plans yet")
+    plan = plan_view(db, plan)
     tasks = db.dev_tasks(plan["id"])
     waits = waiting_on(db, plan["id"])
     st = plan_status(db, plan["id"])

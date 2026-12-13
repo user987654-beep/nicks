@@ -403,7 +403,8 @@ def rendered_sources(snapshot):
         from .evidence_sources import source_entries
         for item in source_entries(rel, raw):
             if item['required'] and item['label'].startswith(('UTF-8 source view:', 'Decoded source view:')):
-                files.append(item['data'].decode('utf-8', 'strict').replace(' (exact UTF-8 original; raw bytes indexed separately)', '').replace(' (decoded view;', ' (decoded view;'))
+                header, separator, body = item['data'].decode('utf-8', 'strict').partition('\n')
+                files.append(header.replace(' (exact UTF-8 original; raw bytes indexed separately)', '') + separator + body)
             elif item['required'] and item['label'].startswith('Reviewed source:'):
                 files.append(f"--- {rel} (exact original, {item.get('encoding', 'base64')}; sha256 {sha256_bytes(raw)}; {len(raw)} bytes) ---\n{base64.b64encode(raw).decode('ascii')}\n")
     return '\n\n'.join(files) or '(no changed text files)'
@@ -1047,7 +1048,7 @@ def open_round(db, job_id: str, *, test_cmd: str | None = None, new_round: bool 
         db.execute(f"INSERT INTO nq_rounds({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", tuple(row.values()))
         if _needs_bundle(job, evidence, gates, db):
             from .judicial_evidence import attach
-            attach(db, job, row)
+            attach(db, job, row, per_judge=True)
         return {**current_round(db, job_id), "reused": False}
 
 
@@ -1116,7 +1117,7 @@ def _repair_bundle(db, job, rnd) -> None:
     except (OSError, ValueError, TypeError):
         return
     if _needs_bundle(job, evidence, gates, db):
-        attach(db, job, rnd)
+        attach(db, job, rnd, per_judge=True)
 
 
 def _fits_inline(prompt: str, runner, provider: str) -> bool:
@@ -1472,15 +1473,16 @@ def _member_attempt(db, job: dict, rnd: dict, member: str, runner, provider: str
         return "refused"
     if not delib and phase != "vote":
         log(f"{NAMES[member]} deliberating ({provider}/{model or 'default'})")
-        from .judicial_evidence import bundle_row, deliberation, deliberation_purpose
-        if bundle_row(db, job['id'], r):
+        from .judicial_evidence import bundle_row, deliberation, deliberation_purpose, inline_deliberation
+        inline = inline_deliberation(db, job, rnd, member, runner, provider, model, own_review)
+        if bundle_row(db, job['id'], r) and inline is None:
             stage = f'nq{r}-deliberation'
             purpose = deliberation_purpose(rnd, member, own_review, job=job)
             run = _new_run(db, job['id'], stage, runner.version()+' (bounded subscription)', model, purpose, None, member=member)
             result = deliberation(db, job, rnd, member, runner, provider, model, Path(run['dir']), timeout, own_review, purpose=purpose)
             d = _finish_run(db, run, result)
         else:
-            prompt = (protocol.deliberation_prompt(job, member, evidence)
+            prompt = inline or (protocol.deliberation_prompt(job, member, evidence)
                       if job.get('params', {}).get('judicial_protocol') else DELIBERATION.format(role=ROLE[member], evidence=evidence))
             if not _fits_inline(prompt, runner, provider):
                 # Without a round bundle a deliberation is verified as an inline request; a paged relay would carry no
@@ -2032,7 +2034,10 @@ def run_independent(db, job_id, settings, runners, *, test_cmd=None, log=lambda 
         run = db.latest_ok_run(job_id, "investigation", member="good")
         if not run:
             prompt, _ = frozen_neutral_prompt(job, settings)
-            prompt = prompt.replace("you have not seen, and will not see,\nany other review of it.", "you have not seen any other judge's conclusions.")
+            old = "You are an independent code reviewer. You review this change on your own: you have not seen, and will not see,\nany other review of it."
+            if prompt.startswith(old):
+                prompt = ("You are an independent code reviewer. You review this change on your own: "
+                          "you have not seen any other judge's conclusions." + prompt[len(old):])
             prompt = ROLE["good"] + "\n" + prompt + "\nCouncil evidence:\n" + "\n\n".join(text for _, _, text in council_responses(db, job_id))
             if cfg:
                 prompt = cfg["good_investigation"]

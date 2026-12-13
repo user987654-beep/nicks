@@ -357,7 +357,7 @@ def frozen_neutral_prompt(job: dict, settings) -> tuple[str, list[str]]:
     return prompt, notes
 
 
-def build_neutral_prompt(job: dict, settings) -> tuple[str, list[str]]:
+def build_neutral_prompt(job: dict, settings, *, template=None) -> tuple[str, list[str]]:
     """The blind prompt (diff + snapshot content only). Returns (prompt, notes)."""
     if job.get("params", {}).get("rework"):
         from .rework import investigation
@@ -386,7 +386,7 @@ def build_neutral_prompt(job: dict, settings) -> tuple[str, list[str]]:
     files = "\n\n".join(parts) or "(no changed text files)"
     ctx_probe = render(pkg, snap, "x" * 16)
     b = _boundary(diff, brief, files, ctx_probe)
-    prompt = NEUTRAL_TEMPLATE.format(head_desc=head, base_desc=base, brief=brief, diff=diff, files=files, b=b,
+    prompt = (template or NEUTRAL_TEMPLATE).format(head_desc=head, base_desc=base, brief=brief, diff=diff, files=files, b=b,
                                      context=render(pkg, snap, b),
                                      tools_note=(" If you have file tools, your read-only working directory is the same "
                                                  "snapshot. If you have none, do not try to call any tool or write "

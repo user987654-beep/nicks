@@ -157,7 +157,7 @@ def _context(job: dict) -> tuple[str, str, str, str]:
     return head, base, brief_txt, diff
 
 
-def build_attack_prompt(job: dict) -> str:
+def build_attack_prompt(job: dict, *, template=None) -> str:
     from .judicial_protocol import load
     if (cfg := load(job)):
         return cfg['evil_attack']
@@ -165,7 +165,7 @@ def build_attack_prompt(job: dict) -> str:
         from .rework import investigation
         return "You are Evil Nick. Challenge the closure claims adversarially within the defined delta scope.\n" + investigation(job)
     head, base, brief, diff = _context(job)
-    return ATTACK_TEMPLATE.format(rules=_RULES, priorities=_PRIORITIES, head_desc=head, base_desc=base,
+    return (template or ATTACK_TEMPLATE).format(rules=_RULES, priorities=_PRIORITIES, head_desc=head, base_desc=base,
                                   brief=brief, diff=diff, b=_boundary(diff, brief))
 
 
