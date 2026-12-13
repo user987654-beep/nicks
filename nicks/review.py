@@ -12,6 +12,7 @@ Durability and duplicate-work rules:
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import secrets
 import sys
@@ -82,14 +83,17 @@ def _changed_files_section(snap: dict, limit: int, boundary: str) -> str:
         if not p.is_file():
             continue
         data = p.read_bytes()
-        if b"\0" in data[:8192] or used + len(data) > limit:
+        entry = f"--- {rel} ---\n{data.decode('utf-8', errors='replace')}"
+        size = len(entry.encode('utf-8')) + 2
+        if b"\0" in data[:8192] or used + size > limit:
             omitted.append(rel)
             continue
-        used += len(data)
-        parts.append(f"--- {rel} ---\n{data.decode('utf-8', errors='replace')}")
+        used += size
+        parts.append(entry)
     if not parts and not omitted:
         return ""
-    body = "\n\n".join(parts) + (f"\n\n(not inlined: {', '.join(omitted)})" if omitted else "")
+    body = "\n\n".join(parts) + (f"\n\n(not inlined: {len(omitted)} files; complete paths and sources remain in the snapshot)"
+                                  if omitted else "")
     return (f"\n=== CHANGED FILES AT THE REVIEWED REVISION {boundary} START ===\n{body}\n"
             f"=== CHANGED FILES {boundary} END ===\n")
 
@@ -206,8 +210,15 @@ class ReviewExecutor:
     # -- recovery ------------------------------------------------------------------
     def recover(self, job_id: str) -> None:
         """Called with the job lock held: anything still 'running' belongs to a dead process."""
+        from .admission import rejection
         for a in self.db.attempts(job_id):
-            if a["status"] == "running":
+            proof = rejection(a['dir']) if a.get('dir') and a['status'] in ('running', 'failed', 'interrupted') else None
+            if (proof and proof.get('prompt_sha256') == a['prompt_sha256'] and not a.get('actual_model')
+                    and not a.get('response_bytes')
+                    and not self.db.one('SELECT id FROM invocations WHERE link_id=?', (a['id'],))):
+                self.db.finish_attempt(a['id'], status='admission-failed', error_class='request_error',
+                                       error=proof['records'][-1]['error'], finished_at=time.time())
+            elif a["status"] == "running":
                 self.db.finish_attempt(a["id"], status="interrupted", error_class="interrupted",
                                        error="process ended before the attempt finished; output (if any) not trusted",
                                        finished_at=time.time())
@@ -216,6 +227,47 @@ class ReviewExecutor:
         for sl in self.db.slots(job_id):
             if sl["status"] in ("running", "exhausted") or (sl["status"] == "done" and sl["attempt_id"] not in ok_ids):
                 self.db.set_slot(job_id, sl["slot"], "pending")
+
+    def _recover_admission_prompt(self, job):
+        """Repair only a wholly unexecuted request, retaining the original and rejected attempts.
+
+        A DB-bound replacement file lets an interruption between writing the
+        prompt and updating its hash finish without replaying any inference.
+        """
+        from .admission import rejection
+        from .cli import _admit_review_prompt
+        directory, snap = job_dir(job['id']), dict(job['snapshot'])
+        record = snap.get('admission_recovery')
+        attempts = self.db.attempts(job['id'])
+        pending = record and snap['prompt_sha256'] == record['original_sha256']
+        if not pending:
+            if record or not attempts or any(a['status'] != 'admission-failed' or not rejection(a['dir']) for a in attempts):
+                return job
+            if (self.db.adversary_runs(job['id']) or self.db.one('SELECT id FROM nq_rounds WHERE job_id=?', (job['id'],))
+                    or self.db.one('SELECT id FROM decisions WHERE job_id=?', (job['id'],))):
+                raise RuntimeError('cannot change a review request after judicial work started')
+            original = (directory/'prompt.txt').read_text(encoding='utf-8')
+            if sha256_bytes(original.encode()) != snap['prompt_sha256']:
+                raise RuntimeError('review prompt integrity failure before admission recovery')
+            prompt = _admit_review_prompt(snap, original, job['params'].get('brief'), self.s,
+                                          list(self.router.routes.values()))
+            if prompt == original:
+                return job
+            (directory/'pre-admission-prompt.txt').write_text(original, encoding='utf-8')
+            (directory/'admitted-prompt.txt').write_text(prompt, encoding='utf-8')
+            record = {'original_sha256': snap['prompt_sha256'], 'prompt_sha256': sha256_bytes(prompt.encode())}
+            snap['admission_recovery'] = record
+            self.db.execute('UPDATE jobs SET snapshot=? WHERE id=?', (json.dumps(snap), job['id']))
+        raw = (directory/'admitted-prompt.txt').read_bytes()
+        if sha256_bytes(raw) != record['prompt_sha256']:
+            raise RuntimeError('admission recovery prompt integrity failure')
+        if sha256_bytes((directory/'prompt.txt').read_bytes()) not in record.values():
+            raise RuntimeError('review prompt changed during admission recovery')
+        (directory/'prompt.tmp').write_bytes(raw)
+        (directory/'prompt.tmp').replace(directory/'prompt.txt')
+        snap['prompt_sha256'] = record['prompt_sha256']
+        self.db.execute('UPDATE jobs SET snapshot=? WHERE id=?', (json.dumps(snap), job['id']))
+        return self.db.get_job(job['id'])
 
     # -- main --------------------------------------------------------------------------
     def run(self, job_id: str) -> dict:
@@ -227,6 +279,7 @@ class ReviewExecutor:
             from .policy import restore, route_allowed
             restore(self.s, job["params"].get("execution_policy"))
             self.router.routes = {rid: r for rid, r in self.router.routes.items() if route_allowed(self.s, r)}
+            job = self._recover_admission_prompt(job)
             snap = job["snapshot"]
             prompt = (job_dir(job_id) / "prompt.txt").read_text(encoding="utf-8")
             if sha256_bytes(prompt.encode("utf-8")) != snap.get("prompt_sha256"):
@@ -318,7 +371,7 @@ class ReviewExecutor:
         kind = self.slot_kinds[slot] if slot < len(self.slot_kinds) else "free"
         free = ("free", lambda r: not r.multi, False)
         sub_attempts = sum(1 for a in self.db.attempts(job_id) if a["route"] in self.router.routes
-                           and self.router.routes[a["route"]].multi)
+                           and self.router.routes[a["route"]].multi and a.get('status') != 'admission-failed')
         roles = {role: f"{v.get('provider')}/{v.get('model')}" for role, v in (self.s.council_subscription or {}).items()}
         from .subscription import route_owner
         borrowed = set()                          # route ids built for ANOTHER role of the same family
@@ -381,7 +434,7 @@ class ReviewExecutor:
         # Concurrent slots: budget that subscription-role slots will still spend on their own first attempt is not
         # available as fallback (otherwise a free worker could be stopped for a replacement that can never run).
         roles = set((self.s.council_subscription or {}).keys())
-        atts = self.db.attempts(job_id)
+        atts = [a for a in self.db.attempts(job_id) if a.get('status') != 'admission-failed']
         multi = {rid for rid, r in self.router.routes.items() if r.multi}
         committed = sum(1 for sl in self.db.slots(job_id)
                         if sl["slot"] != slot and sl["status"] != "done"

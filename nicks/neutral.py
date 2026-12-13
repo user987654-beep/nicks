@@ -371,13 +371,15 @@ def build_neutral_prompt(job: dict, settings) -> tuple[str, list[str]]:
         if b"\0" in data[:8192]:
             omitted.append(f"{rel} (binary)")
             continue
-        if used + len(data) > settings.neutral_inline_bytes:
+        entry = f"--- {rel} ---\n{data.decode('utf-8', errors='replace')}"
+        size = len(entry.encode('utf-8')) + 2
+        if used + size > settings.neutral_inline_bytes:
             omitted.append(f"{rel} (size budget)")
             continue
-        used += len(data)
-        parts.append(f"--- {rel} ---\n{data.decode('utf-8', errors='replace')}")
+        used += size
+        parts.append(entry)
     if omitted:
-        parts.append("Omitted from this listing: " + ", ".join(omitted))
+        parts.append(f"Omitted from this listing: {len(omitted)} files; complete paths and sources remain in the snapshot.")
     from .context import for_job, render
     pkg = for_job(job["snapshot"], diff, settings.review_context_bytes, settings.review_context_file_bytes,
                   exclude=settings.review_context_exclude)
@@ -390,7 +392,7 @@ def build_neutral_prompt(job: dict, settings) -> tuple[str, list[str]]:
                                                  "snapshot. If you have none, do not try to call any tool or write "
                                                  "tool-call markup: review from this material and say what you could "
                                                  "not verify."))
-    notes = [f"{len(omitted)} changed file(s) not inlined: {', '.join(omitted)}"] if omitted else []
+    notes = [f"{len(omitted)} changed file(s) not inlined; retained in the snapshot"] if omitted else []
     notes.append(f"related unchanged files provided: {', '.join(i['path'] for i in pkg['included']) or 'none'}"
                  + (f"; related but over budget: {', '.join(o['path'] for o in pkg['omitted'])}" if pkg["omitted"] else ""))
     return prompt, notes

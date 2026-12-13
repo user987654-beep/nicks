@@ -213,7 +213,7 @@ def relay(prompt, out, invoke, timeout):
         # Small responses from older adapters can be retained verbatim. Large
         # notes remain archived; the model must supply bounded working memory.
         updated = value.get('state')
-        if updated is None:
+        if updated is None or (isinstance(updated, str) and not updated.strip()):
             updated = state + ('\n' + value['notes'] if note else '\n' + retrieved)
         if not isinstance(updated, str) or max(sizes(updated).values()) > MAX_RELAY_STATE:
             raise ValueError('private working state exceeds its bounded context allowance')

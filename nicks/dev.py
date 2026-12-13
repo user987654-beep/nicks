@@ -119,6 +119,11 @@ def _strs(v) -> bool:
     return isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)
 
 
+def _valid_task_branch(task_id):
+    return subprocess.run(['git', 'check-ref-format', 'refs/heads/nicks/plan/' + task_id],
+                          capture_output=True, env=_git_env()).returncode == 0
+
+
 def _bad_glob(pat: str) -> str | None:
     if pat.startswith(("/", "~")) or "\\" in pat:
         return "must be a repository-relative path or glob"
@@ -172,6 +177,8 @@ def validate_manifest(m: dict, root: Path, base_sha: str, settings, existing_ids
             errs.append(f"tasks[{i}]: `id` must be a short identifier ([A-Za-z0-9_.-])")
             continue
         tid = t["id"]
+        if not _valid_task_branch(tid):
+            errs.append(f"task {tid}: id is not a valid Git branch component")
         missing = [f for f in TASK_FIELDS if f not in t]
         if missing:
             errs.append(f"task {tid}: missing {', '.join(missing)}")
@@ -1312,6 +1319,9 @@ def _execute(db, settings, plan: dict, task: dict, pool: WorkerPool, log, deadli
     if value:
         deadline = min(deadline if deadline is not None else float("inf"), value["deadline"])
     tid, spec = task["task_id"], task["spec"]
+    if not _valid_task_branch(tid):
+        db.set_dev_task(plan['id'], tid, 'blocked', 'task id is not a valid Git branch component; amend the task')
+        return _finish(db, plan, tid, 'blocked', None, log)
     prior = db.dev_attempts(plan["id"], tid)
     attempt_limit = settings.dev_max_attempts
     if value and value.get('automatic_reservation'):
@@ -1368,8 +1378,22 @@ def _execute(db, settings, plan: dict, task: dict, pool: WorkerPool, log, deadli
                                   error=str(exc)[:600], finished_at=time.time())
             db.set_dev_task(plan["id"], tid, "blocked", str(exc)[:500])
             return _finish(db, plan, tid, "blocked", aid, log)
-        outcome = _attempt(db, settings, plan, spec, w, pool, aid, adir, gitdir, wt, start, base_prompt, secrets_, log,
-                           deadline)
+        try:
+            outcome = _attempt(db, settings, plan, spec, w, pool, aid, adir, gitdir, wt, start, base_prompt, secrets_, log,
+                               deadline)
+        except Exception as exc:
+            current = next(a for a in db.dev_attempts(plan['id'], tid) if a['id'] == aid)
+            if current['status'] == 'running':
+                try:
+                    partial = _preserve_partial(gitdir, wt, start, adir)
+                except Exception:
+                    partial = None  # the original attempt directory is retained even if Git/storage failed
+                with db.tx():
+                    db.finish_dev_attempt(aid, status='internal-error', failure_kind='infra', error_class='internal',
+                                          error=str(exc)[:600], finished_at=time.time(),
+                                          detail=dict(current['detail'], partial=partial))
+                    db.set_dev_task(plan['id'], tid, 'blocked', f'internal execution error: {exc}; inspect retained attempt')
+            raise
         if outcome == "implemented":
             return _finish(db, plan, tid, "implemented", aid, log)
         if outcome == 'admission':
@@ -1965,6 +1989,7 @@ def verify_integration(db, settings, plan: dict) -> dict:
 
 def _verify_integration(db, settings, plan, extra_commands=()):
     """Existing final gates; caller holds the plan lock."""
+    plan = db.dev_plan(plan['id'])
     gitdir, wt, head = ensure_state(db, plan)
     g(gitdir, wt, "reset", "--quiet", "--hard", head)
     out = Path(plan["dir"]) / "integration" / (time.strftime("v%Y%m%d-%H%M%S-") + secrets.token_hex(2))
@@ -2023,13 +2048,23 @@ VERDICT_STATUS = {"APPROVED": "complete", "REJECTED": "rejected", "BLOCKED": "bl
 def conclude(db, plan_ref: str) -> dict:
     """Record The Nickquisition's authoritative verdict on the plan's final review. Only APPROVED for the CURRENT
     cumulative state makes a plan `complete`; a rejected, blocked or incomplete verdict never does."""
+    # Keep the selected round, live tasks, integration result and review binding
+    # stable through the completion write, including callers already holding a plan lock.
+    with db.tx():
+        return _conclude_current(db, plan_ref)
+
+
+def _conclude_current(db, plan_ref):
     plan = db.dev_plan(plan_ref)
     job_id = plan.get("review_job")
     if not job_id:
         raise DevError("the plan has no final review yet (`nicks dev integrate`)")
     job = db.get_job(job_id)
-    v = db.one("SELECT * FROM nq_verdicts WHERE job_id=? ORDER BY id DESC LIMIT 1", (job_id,))
-    if not v:
+    from .nickquisition import current_round, publication_ready, verify as verify_verdict
+    rnd = current_round(db, job_id)
+    v = (db.one("SELECT * FROM nq_verdicts WHERE job_id=? AND round=? ORDER BY id DESC LIMIT 1",
+                (job_id, rnd['round'])) if rnd else None)
+    if not rnd:
         from .config import load_settings
         from .policy import restore
         blockers = judgment_blockers(restore(load_settings(), (plan.get("detail") or {}).get("execution_policy")))
@@ -2039,19 +2074,34 @@ def conclude(db, plan_ref: str) -> dict:
                     "report": None, "blockers": blockers}
         raise DevError(f"The Nickquisition has not ruled on job {job_id} yet")
     reviewed_head = (job["snapshot"] or {}).get("head_commit")
-    from .nickquisition import publication_ready
-    released = publication_ready(db, job_id, v['round'])
-    verdict = v['verdict'] if released else 'INTEGRITY-FAILURE'
+    checked = verify_verdict(db, job_id, rnd['round'])
+    released = bool(v and publication_ready(db, job_id, rnd['round']))
+    if released:
+        verdict = v['verdict']
+    elif (checked['integrity'] == 'ok' and checked.get('delivery_integrity') == 'ok'
+          and (not v or checked['verdict'] == 'INCOMPLETE')):
+        verdict = 'INCOMPLETE'
+    else:
+        verdict = 'INTEGRITY-FAILURE'
+    v = v or dict(round=rnd['round'], verdict=None, tally=None, report_path=None, json_path=None)
     status = VERDICT_STATUS.get(verdict, 'incomplete')
     live = [t for t in db.dev_tasks(plan['id']) if t['status'] != 'superseded']
     if reviewed_head != plan.get("head") or not live or any(t['status'] != 'verified' for t in live):
         status = "stale-review"                # the plan changed after the review: judge the current state again
         verdict = 'INCOMPLETE'
+    integration = (plan.get('detail') or {}).get('integration')
+    if plan['status'] == 'integration-failed' or (integration and not integration.get('passed')):
+        status, verdict = 'integration-failed', 'INCOMPLETE'
+    elif integration and integration.get('head') != plan.get('head'):
+        status, verdict = 'stale-review', 'INCOMPLETE'
     dest = Path(plan["dir"]) / "verdict"
     dest.mkdir(exist_ok=True)
     dest.chmod(0o700)  # raw judicial archives may include sealed, incomplete submissions
     for suffix in ('md', 'json'):
-        source = Path(v['report_path' if suffix == 'md' else 'json_path'])
+        path = v['report_path' if suffix == 'md' else 'json_path']
+        if not path:
+            continue
+        source = Path(path)
         if source.is_file():
             target = dest / f"{job_id}-r{v['round']}-verdict.{suffix}"
             shutil.copyfile(source, target)

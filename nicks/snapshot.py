@@ -326,7 +326,7 @@ def capture(
         "files_changed": files,
         "insertions": adds,
         "deletions": dels,
-        "changed_files": names[:500],
+        "changed_files": names,
         "excluded_from_diff": excluded_from_diff,
         "excluded_from_snapshot": excluded_snapshot,
         "redactions": {"diff": diff_redactions, "snapshot": snap_redactions},

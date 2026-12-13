@@ -438,7 +438,7 @@ def _resume(db, settings, plan_id, ledger, log):
 
 
 def _review(db, settings, plan, cycle, wt, log, *, frozen=None):
-    from .cli import _dev_council
+    from .cli import _dev_council, _admit_review_prompt
     from .review import ReviewExecutor, build_prompt, create_job, job_dir
     from .snapshot import capture, make_writable
     import shutil
@@ -460,8 +460,7 @@ def _review(db, settings, plan, cycle, wt, log, *, frozen=None):
                               inline_limit=settings.council_inline_bytes,
                               context_bytes=settings.review_context_bytes, context_file_bytes=settings.review_context_file_bytes,
                               context_exclude=settings.review_context_exclude)
-        from .evidence_delivery import budget
-        budget(prompt)
+        prompt = _admit_review_prompt(snap, prompt, brief, settings, routes)
         create_job(db, snap, prompt, settings, {'brief': brief, 'slot_kinds': kinds, 'strict_composition': True,
                    'hybrid': True, 'rework': c, 'development': frozen,
                    'development_verification': cycle['verification']}, job_id=job_id)
