@@ -37,3 +37,12 @@ receipts with a manual ballot or summarize originals for another judge.
 For user-authorized recovery of a released INCOMPLETE Delta round with terminal malformed scope ballots,
 use the shared `retry-ballots` workflow. It preserves the old round and obtains three fresh ballots under
 one separately recorded judicial budget; it cannot retry a substantive rejection or renew an existing allowance.
+
+## Update notifications
+
+Normal `nicks` invocations check for stable releases in the background. If the CLI
+prints an update notice, relay its installed/available versions and `nicks update`
+instructions concisely. Do not install an update without the user requesting it.
+Use `nicks update --check` only for an explicit update-status request; do not add
+extra checks to each workflow. `NICKS_NO_UPDATE_CHECK=1` disables automatic checks.
+See [update instructions](../../docs/UPDATES.md) for supported installations.

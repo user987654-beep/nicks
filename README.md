@@ -4,7 +4,7 @@
 
 Council of Nicks builds and reviews software with independent AI agents, automated verification, and a three-judge verdict.
 
-Version 0.4.9 reduces repeated evidence metadata with requestable, hash-verified indexes and adapts page delivery to each reviewer’s serialized request budget. Explicit resume can retry an empty or unusable strict review with its assigned model and remaining attempt budget. Reviewers and judges receive original requirements, the approved specification and relevant story acceptance criteria alongside task criteria.
+Version 0.4.10 adds cached stable-release notifications and an explicit, safe update command. Automatic rework preserves the exact approved clarification and its digest through corrections, resume and subsequent reviews, including exclusions absent from task descriptions.
 
 Run every workflow—guided, unattended delivery, rework, and competing implementations—from Claude Code, Codex CLI or Google Antigravity. Choose any combination of your Claude, ChatGPT/Codex and Google Antigravity subscriptions independently of the host.
 
@@ -78,6 +78,12 @@ nicks config set high-usage-models off   # the default
 ```
 
 ## Use it
+
+Nicks checks for stable releases in the background without installing anything.
+Use `nicks update --check` to check explicitly and `nicks update` to update a clean
+public Git installation. Set `NICKS_NO_UPDATE_CHECK=1` to disable automatic checks.
+See [update instructions](docs/UPDATES.md) for cache behavior, JSON output and
+unsupported installations, and the [changelog](CHANGELOG.md) for release notes.
 
 In Claude Code, start with `/nicks dev "Describe the feature"`. In Codex CLI, use the installed `nicks` skill. The underlying CLI is the same:
 

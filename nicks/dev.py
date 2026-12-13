@@ -798,7 +798,8 @@ def verify(gitdir: Path, out: Path, commands: list[str], timeout: float, keep_go
     runs = []
     for i, cmd in enumerate(commands, 1):
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(Path.home()), "LANG": "C.UTF-8",
-               "PYTHONDONTWRITEBYTECODE": "1", "PWD": str(tree), "TMPDIR": "/tmp"}
+               "PYTHONDONTWRITEBYTECODE": "1", "PWD": str(tree), "TMPDIR": "/tmp",
+               "_NICKS_UPDATE_CHECKED": "1"}
         argv = wrap(["/bin/sh", "-c", cmd], snapshot=tree, home=home, binary="/bin/sh", network=False, writable=True)
         t0 = time.time()
         try:

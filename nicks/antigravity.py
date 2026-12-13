@@ -654,7 +654,8 @@ def agy_env() -> dict:
     extra = tuple(x.strip() for x in os.environ.get("NICKS_WORKER_ENV", "").split(",") if x.strip())
     keep = lambda k: (k in ENV_KEEP or k.startswith("LC_") or k in extra
                       or k.startswith(tuple(x for x in extra if x.endswith("_"))))
-    return {k: v for k, v in os.environ.items() if keep(k) and not k.upper().startswith(ENV_NEVER)}
+    return {**{k: v for k, v in os.environ.items() if keep(k) and not k.upper().startswith(ENV_NEVER)},
+            '_NICKS_UPDATE_CHECKED': '1'}
 
 
 @__import__("contextlib").contextmanager

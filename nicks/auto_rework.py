@@ -13,9 +13,28 @@ from .evidence_delivery import save
 
 
 def metadata(db, plan, task_id):
-    return {'plan': plan['id'], 'task': task_id, 'request': plan['request'],
-            'manifest': plan['manifest'],
-            'specs': {t['task_id']: t['spec'] for t in db.dev_tasks(plan['id'])}}
+    from . import intake
+    result = {'plan': plan['id'], 'task': task_id, 'request': plan['request'],
+              'manifest': plan['manifest'],
+              'specs': {t['task_id']: t['spec'] for t in db.dev_tasks(plan['id'])}}
+    detail = plan.get('detail') or {}
+    accepted = detail.get('intake')
+    if accepted:
+        try:
+            text = intake.specification(dict(accepted, status='accepted'), plan['request'])
+        except (ValueError, OSError) as exc:
+            raise dev.DevError('approved specification cannot be verified: ' + str(exc)) from exc
+        result['approved_specification'] = {
+            'text': text,
+            'sha256': accepted['spec_id']}
+    else:
+        inherited = (detail.get('rework') or {}).get('original_requirements', {}).get('approved_specification')
+        if inherited is not None:
+            if (not isinstance(inherited, dict) or not isinstance(inherited.get('text'), str)
+                    or intake.digest(inherited['text'].encode('utf-8')) != inherited.get('sha256')):
+                raise dev.DevError('inherited approved specification identity mismatch')
+            result['approved_specification'] = deepcopy(inherited)
+    return result
 
 
 def scope_key(task_id):
@@ -72,7 +91,12 @@ def _task(db, plan_id, task_id):
 
 
 def _unchanged(db, plan, frozen):
-    if metadata(db, plan, frozen['task']) != frozen:
+    current = metadata(db, plan, frozen['task'])
+    # Older jobs did not freeze intake. Keep their existing sealed contracts
+    # resumable, while still validating any accepted document that exists now.
+    if 'approved_specification' not in frozen:
+        current.pop('approved_specification', None)
+    if current != frozen:
         raise dev.DevError('reviewed requirements changed; automatic rework cannot broaden the frozen task')
 
 
@@ -126,6 +150,9 @@ def after_verdict(db, settings, job_id, log=dev._log):
                 return _block(db, plan['id'], ledger, job_id, 'automatic rework allowance exhausted or disabled')
             try:
                 _unchanged(db, plan, frozen)
+                # Upgrade only a NEW reservation. Existing contracts and review
+                # receipts remain byte-identical across resume.
+                frozen = metadata(db, plan, frozen['task'])
             except dev.DevError as exc:
                 return _block(db, plan['id'], ledger, job_id, str(exc))
             tasks = [t for t in db.dev_tasks(plan['id']) if t['status'] != 'superseded']

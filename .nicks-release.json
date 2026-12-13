@@ -1,12 +1,16 @@
 {
   "files": {
+    "CHANGELOG.md": {
+      "mode": "100644",
+      "sha256": "5645422eaf6c223ed01b5a0cf28fa5f5fea6126ed68ed914c8e04aed7a605b6b"
+    },
     "NOTICE": {
       "mode": "100644",
       "sha256": "1630b9b61a42cc279565cf908254ce057774c16e7dfcd58a5355a082dcc1db24"
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "d4b118c1c1feeed349bea1ddcd7ac4517c05b7ca67d43609bcdb98278092ecda"
+      "sha256": "1fda34af9083c0fd2b297d3b58b9d26cfdb4ec2cf61d6463b94e577d06146263"
     },
     "bin/nicks": {
       "mode": "100755",
@@ -15,6 +19,10 @@
     "docs/REQUIREMENTS_INTAKE.md": {
       "mode": "100644",
       "sha256": "b9b7901c92da398bbb7b941cf188d619a94efc9a32db57182e1c3170cdbcaa11"
+    },
+    "docs/UPDATES.md": {
+      "mode": "100644",
+      "sha256": "f06d2022ba124c92d016e23b80e99fc7d4d41fd6611af0a3fab71aa5188ee290"
     },
     "docs/images/architect-nick.png": {
       "mode": "100644",
@@ -50,7 +58,7 @@
     },
     "nicks/__init__.py": {
       "mode": "100644",
-      "sha256": "dec7bfc7d68a9d4600ed87d7d36d6c75fe84d4daadbf7575e2368d085dfe931e"
+      "sha256": "8e05d49041f45af2ae1eb4f8238623033146e2f75c3f02604a321e3a44080c6f"
     },
     "nicks/__main__.py": {
       "mode": "100644",
@@ -62,7 +70,7 @@
     },
     "nicks/antigravity.py": {
       "mode": "100644",
-      "sha256": "5c56bf776c543a3ae3464db4845515d34d6d61cdd35d06017b0a41c9107890ec"
+      "sha256": "a8525de870c155b31f4d654b1224411f387872d243e4604e0e872da0152043ee"
     },
     "nicks/architect.py": {
       "mode": "100644",
@@ -70,7 +78,7 @@
     },
     "nicks/auto_rework.py": {
       "mode": "100644",
-      "sha256": "bfe8c4bdc2e6aa95bd7653bd9ab21abc67c7524bbf2e5612fb5f4d9e24063284"
+      "sha256": "57cba5d21650488dadb45fc80c6d6c7faab984e337e226f9735d2f3d94424143"
     },
     "nicks/ballot_recovery.py": {
       "mode": "100644",
@@ -86,7 +94,7 @@
     },
     "nicks/cli.py": {
       "mode": "100644",
-      "sha256": "bb20fe42a60e93c563363e91cc9983ed20c2823e7c386d9a2c27da8ef9ac08e0"
+      "sha256": "4eda5046e2d970a9e4d6da847a41943df5c9f390ad3405c6451c6b3563bd2eda"
     },
     "nicks/competing.py": {
       "mode": "100644",
@@ -122,7 +130,7 @@
     },
     "nicks/dev.py": {
       "mode": "100644",
-      "sha256": "e2a7dd5882b305986fcc1033ca9f182fa7ce40007fe794188640d0ed1f0fa063"
+      "sha256": "380b7a30e8eadeec52a67a7ed6aed9643f2e3bd14569606ff8843f17aa98caa9"
     },
     "nicks/diagnostic.py": {
       "mode": "100644",
@@ -238,7 +246,7 @@
     },
     "nicks/rework.py": {
       "mode": "100644",
-      "sha256": "320f3b06ca370e6a324af17ca940067f71c77053b370db7dff69a3e6440629c3"
+      "sha256": "e63a704dbfbd44f18c0b73aaac0172cb1479a91b473ec79c5011ffa5cc1faea9"
     },
     "nicks/router.py": {
       "mode": "100644",
@@ -246,7 +254,7 @@
     },
     "nicks/runner.py": {
       "mode": "100644",
-      "sha256": "42951e9fabe4345504da9e9df9718da438c89278d2bdefb7b0eeb37c355ed376"
+      "sha256": "4bc098ffdcb1ad49c2d40196545d340670b6007e55325f1b406f42132c9ab2cf"
     },
     "nicks/sandbox.py": {
       "mode": "100644",
@@ -272,6 +280,10 @@
       "mode": "100644",
       "sha256": "3c239e6aea94a3c22ce0a93f92c481f9d8739ad1a24413b2d28c69bb1226d14f"
     },
+    "nicks/update.py": {
+      "mode": "100644",
+      "sha256": "8c314e1af213cf3c7f027c9c8b7d9451ed4b50c159c47c4c950393096e783d7d"
+    },
     "nicks/usability.py": {
       "mode": "100644",
       "sha256": "aa3408cceb9356d47b67f1e1a55785fd3277cff5a7b5a526d7da366b91f29adc"
@@ -282,11 +294,11 @@
     },
     "pyproject.toml": {
       "mode": "100644",
-      "sha256": "351f5f525436daf053fe447e90aab06409e0766b5edfcd7ca4a34b33eb210174"
+      "sha256": "242bfc265a1c09afbb2e5bcfc2b63534d729fc097dcbbb10b86cfeb02b7c4f94"
     },
     "skill/antigravity-nicks/SKILL.md": {
       "mode": "100644",
-      "sha256": "3711f7af9af5a27c7c8f8cae8715c8ed651bb5268c03c26c918a9e6fe0c1853e"
+      "sha256": "075212cde4eb4c34b42e198e57e99d5bae65c6cd26100a4b42c5c9460eb5d735"
     },
     "skill/antigravity-nicks/WORKFLOW.md": {
       "mode": "120000",
@@ -294,7 +306,7 @@
     },
     "skill/codex-nicks/SKILL.md": {
       "mode": "100644",
-      "sha256": "4e66fb5964fa1247e24033f0e5e274b9a3ea40350a381fb527969828eb47b488"
+      "sha256": "e3a0559d646ee1d468daf5518ce36e8158d9863494367f8aa2d1efee50ada924"
     },
     "skill/codex-nicks/WORKFLOW.md": {
       "mode": "120000",
@@ -302,7 +314,7 @@
     },
     "skill/nicks/SKILL.md": {
       "mode": "100644",
-      "sha256": "ee366f0ec342e028d7b00252eea67551efc18ec0baeab0fb3a3a224f9943274b"
+      "sha256": "fc34d0c2b0f03b2bcfdfeb467c8323d5bd291ada88fc36e0d74bc28db240809d"
     },
     "skill/nicks/WORKFLOW.md": {
       "mode": "120000",
@@ -314,5 +326,5 @@
     }
   },
   "schema": 1,
-  "version": "v0.4.9"
+  "version": "v0.4.10"
 }

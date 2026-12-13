@@ -1343,6 +1343,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"nicks {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    from .update import command as update_command
+    update = sub.add_parser('update', help='check for or explicitly install the latest stable release')
+    update.add_argument('--check', action='store_true', help='only check; never install')
+    update.add_argument('--json', action='store_true', help='machine-readable update result')
+    update.set_defaults(func=update_command)
+
     init = sub.add_parser("init", help="automatically discover free/local capacity and connected subscriptions")
     init.add_argument("--json", action="store_true", help="machine-readable startup summary")
     init.add_argument("--subscriptions", type=_profile_arg, metavar="PROFILE", help=SUBSCRIPTIONS_HELP)
@@ -1569,7 +1575,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args((sys.argv[1:] if argv is None else argv) or ["init"])
+    argv = (sys.argv[1:] if argv is None else argv) or ['init']
+    from .update import automatic
+    automatic(argv)
+    args = build_parser().parse_args(argv)
     if getattr(args, "base_pos", None):
         if args.base and args.base != args.base_pos:
             print("nicks: give the base either positionally or with --base, not both", file=sys.stderr)

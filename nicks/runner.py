@@ -51,6 +51,7 @@ def base_env() -> dict:
         OPENCODE_DISABLE_PROJECT_CONFIG="1",
         OPENCODE_DISABLE_CLAUDE_CODE="1",
         OPENCODE_DISABLE_AUTOUPDATE="1",
+        _NICKS_UPDATE_CHECKED="1",  # Nested CLI calls must not restart checks in an isolated HOME.
     )
     return env
 

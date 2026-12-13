@@ -37,3 +37,12 @@ host (`NICKS_DELIVERY_HOST=1`), never call `deliver` or `rework`.
 Large Nickquisition jobs use bounded original-evidence delivery on both hosts. Use `nickquisition run` to resume acknowledged delivery and existing ballots. `nickquisition scale`
 explicitly continues an intact previous INCOMPLETE round without ballots. Never bypass missing delivery
 receipts with a manual ballot or summarize originals for another judge.
+
+## Update notifications
+
+Normal `nicks` invocations check for stable releases in the background. If the CLI
+prints an update notice, relay its installed/available versions and `nicks update`
+instructions concisely. Do not install an update without the user requesting it.
+Use `nicks update --check` only for an explicit update-status request; do not add
+extra checks to each workflow. `NICKS_NO_UPDATE_CHECK=1` disables automatic checks.
+See [update instructions](../../docs/UPDATES.md) for supported installations.

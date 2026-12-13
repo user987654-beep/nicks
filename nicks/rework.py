@@ -202,6 +202,8 @@ def prepare(db, settings, plan_id, job_id, seconds, *, automatic=None):
                     'integration_verify': dev.integration_commands(plan, db),
                     'scope': SCOPE, 'consensus_corrections': 1, 'judicial_corrections': 1,
                     'parent_correction_budget_unchanged': True}
+        if original and 'original_requirements' in original:
+            contract['original_requirements'] = deepcopy(original['original_requirements'])
         if reservation is not None:
             contract.update(deadline=reservation['deadline'],
                             automatic_reservation=cycle['sha256'], automatic_limits=reservation['limits'],
