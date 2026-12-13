@@ -131,9 +131,23 @@ def fits_execution_budget(text):
 
 def index(manifest):
     # An index is metadata, never a substitute for the original documents.
-    return json.dumps([{'id': d['id'], 'label': d['label'], 'bytes': d['size_bytes'],
-                        'sha256': d['sha256'], 'encoding': d['encoding'], 'pages': d['pages'],
-                        'required': d['required']} for d in manifest['documents']], ensure_ascii=True, separators=(',', ':'))
+    from .evidence_bundle import index_bytes
+    return index_bytes(manifest['documents']).decode('utf-8')
+
+
+def request_index(manifest):
+    from .evidence_bundle import index_document, index_bytes
+    indexed = index_document(manifest)
+    if indexed is None:
+        return 'DOCUMENT INDEX:\n' + index(manifest) + '\n'  # historical requests stay byte-identical
+    position, doc = indexed
+    directory = index_bytes([doc] + manifest['documents'][position+1:]).decode('utf-8')
+    if len(directory.encode()) > 16000:
+        raise DeliveryError('requestable index directory exceeds the bounded metadata allowance')
+    return ('REQUESTABLE DOCUMENT INDEX:\n' + directory + '\n'
+            f'The index covers all {position} original documents, with exact labels, hashes, sizes, '
+            'encodings and ordered page IDs. Request its pages through {"requests":["page ID",...]} '
+            'when you need to locate any original. Additional documents listed here remain directly requestable.\n')
 
 
 def required_pages(manifest):
@@ -162,13 +176,43 @@ NOTES_SHARE = 0.4      # of a provider-limited request budget, for the judge's a
 MIN_NOTE = 300
 
 
-def note_allowance(manifest, notes, receipts, page, start=0):
-    """Characters one page acknowledgment's notes may use. MAX_NOTE by default. Under a smaller provider limit
-    (Antigravity) every request carries all earlier notes, so the allowance shares NOTES_SHARE of the budget over the
-    evidence still to be acknowledged; the notes then always fit, also in the completion request and on resume (the
-    value is derived only from accepted steps, so it is reproduced exactly)."""
+def note_allowance(manifest, notes, receipts, page, start=0, purpose="", task_contract="", wire_sizes=None):
+    """Private notes allowance derived from frozen evidence and accepted steps.
+
+    Indexed deliveries bound actual double-escaped note bytes as well as
+    characters. Legacy bundles keep their historical character allowances.
+    Reserve completion framing and future receipt growth before inference.
+    """
     from .request_context import HEADROOM, LIMIT, RUNNER_RESERVE, current_limit
     limit = current_limit()
+    from .evidence_bundle import index_document
+    if index_document(manifest) is not None:
+        from .request_context import sizes
+        # Completion is the smallest future request. Reserve its exact serialized
+        # contract/directory plus correction/history growth before admitting a page.
+        framing = _request(manifest, '0'*64, purpose, [], receipts=receipts, task_contract=task_contract)
+        available = limit - HEADROOM - RUNNER_RESERVE - max(sizes(framing).values()) - 4096
+        if available < 4096:
+            raise DeliveryError('task and index framing leave insufficient room for evidence and private notes')
+        used = max(sizes(json.dumps(notes, ensure_ascii=True)).values())
+        seen, _, _ = _progress(manifest, receipts)
+        remaining_pages = [p for p in required_pages(manifest) if p not in seen and p != page]
+        def wire(p):
+            return wire_sizes[p] if wire_sizes is not None else 6*page_size(manifest, p)
+        remaining = sum(wire(p) for p in remaining_pages)
+        # Subtracting raw consumed bytes is conservative: serialized ASCII JSON
+        # never uses fewer bytes than the original UTF-8. Measure each frozen page
+        # once before inference rather than assuming every source byte needs 6x.
+        remaining += max(0, wire(page) - start) if page is not None else 0
+        # Every physical page has a possible short tail. Note limits are measured
+        # in their actual double-escaped wire bytes, not a worst-case multiplier
+        # applied to ordinary prose. Receipts retain all accepted notes.
+        steps = max(1, len(remaining_pages) + 1 + -(-remaining // max(1, int(available*.35))))
+        left = int(available * NOTES_SHARE) - used - 200*steps
+        allowance = min(MAX_NOTE, left // steps)
+        if allowance < 1:
+            raise DeliveryError('private notes and remaining receipt history exceed the delivery budget; no inference')
+        return allowance
     if limit >= LIMIT:
         return MAX_NOTE
     budget = limit - HEADROOM - RUNNER_RESERVE
@@ -192,7 +236,7 @@ def effective_task(purpose, task_contract=''):
             f'Additional trusted task contract:\n{task_contract}')
 
 
-def _request(manifest, root_hash, purpose, notes, page=None, content=None, *, receipts=(), task_contract='', page_range=None):
+def _request(manifest, root_hash, purpose, notes, page=None, content=None, *, receipts=(), task_contract='', page_range=None, wire_sizes=None):
     seen, history, repeated = _progress(manifest, receipts)
     needed = required_pages(manifest)
     missing = [p for p in needed if p not in seen]
@@ -202,6 +246,12 @@ def _request(manifest, root_hash, purpose, notes, page=None, content=None, *, re
               f'missing {len(missing)}: {json.dumps(missing)}. Acknowledged page history: '
               f'{json.dumps(acknowledged)}. Previous requested page sets: '
               f'{json.dumps([h[0] for h in history])}. Remaining request cycles: {MAX_REVISITS-len(history)}.\n')
+    from .evidence_bundle import index_document
+    if index_document(manifest) is not None:
+        status = (f'PHASE: {phase}. Required pages complete: {len(needed)-len(missing)}/{len(needed)}. '
+                  f'Accepted page fragments: {len(notes)}. Remaining request cycles: {MAX_REVISITS-len(history)}. '
+                  'The orchestrator supplies every missing required page before completion. '
+                  'Original identities and ordered pages are available through the requestable index.\n')
     if repeated and page is None:
         status += (f'CORRECTIVE GUIDANCE: All required original pages were delivered and acknowledged. '
                    f'The same already acknowledged request set was served twice: {json.dumps(repeated)} '
@@ -221,20 +271,21 @@ def _request(manifest, root_hash, purpose, notes, page=None, content=None, *, re
             f'Artifact: {manifest["artifact"]}. Immutable evidence manifest: {root_hash}.\n'
             'The document index lists original file references, sizes, hashes, ordered page IDs and multiplicities. '
             'Repeated content is sent once but every original occurrence is retained in the manifest.\n'
-            f'DOCUMENT INDEX:\n{index(manifest)}\n'
+            + request_index(manifest) +
             'YOUR PRIVATE NOTES FROM EARLIER STEPS (not other judges\' notes):\n' + json.dumps(notes, ensure_ascii=True))
     if page is not None:
+        allowance = note_allowance(manifest, notes, receipts, page, page_range[0] if page_range else 0, purpose, task_contract, wire_sizes)
         range_note = (f'\nPAGE BYTE RANGE: {page_range[0]}:{page_range[1]} of '
                       f'{page_size(manifest, page)} UTF-8 bytes; this is a fragment of the indexed page.\n'
                       if page_range else '')
         suffix = (range_note + f'\nORIGINAL EVIDENCE PAGE {page} BEGIN\n{content}\nORIGINAL EVIDENCE PAGE END\n'
             'Read this original page in its indexed document context. Write notes ONLY about this page; earlier '
             'notes are retained verbatim by the orchestrator and must not be copied or restated. '
-            + (_note_guidance(note_allowance(manifest, notes, receipts, page, page_range[0] if page_range else 0)))
+            + (_note_guidance(allowance, wire=index_document(manifest) is not None))
             + 'Keep every substantive finding, dissent, '
             'uncertainty and needed original-page reference in your notes. Do not vote yet. Return exactly one JSON '
             f'object: {{"ack":"{page}","manifest":"{root_hash}","notes":"your private notes, at most '
-            f'{note_allowance(manifest, notes, receipts, page, page_range[0] if page_range else 0)} characters"}}. '
+            f'{allowance} characters"}}. '
             'If the material does not support a finding, say so rather than inventing one.')
     else:
         suffix = ('\nAll required original pages were delivered and acknowledged in earlier steps. This request '
@@ -250,7 +301,16 @@ def _request(manifest, root_hash, purpose, notes, page=None, content=None, *, re
     return budget(prompt)  # includes the page, index, history, notes and all framing
 
 
-def _note_guidance(allowance):
+def note_wire_size(text):
+    # Exclude only the six JSON string-envelope bytes, already in the framing.
+    return len(json.dumps(json.dumps(text, ensure_ascii=True), ensure_ascii=True)) - 6
+
+
+def _note_guidance(allowance, *, wire=False):
+    if wire:
+        return (f'Notes may occupy at most {allowance} serialized bytes after ASCII JSON escaping twice '
+                '(plain ASCII uses one byte per character; supplementary Unicode uses fourteen). '
+                'Keep concise findings and references within this bound. ')
     if allowance == MAX_NOTE:       # default requests keep their historical bytes
         return ('Aim for 2000 characters; the hard allowance is larger so substantive findings are not silently '
                 'cut. ')
@@ -313,7 +373,7 @@ def execution_task(purpose, scope):
 
 
 def page_request(manifest, root_hash, purpose, notes, page, content, *, start=0,
-                 receipts=(), task_contract='', correction=''):
+                 receipts=(), task_contract='', correction='', wire_sizes=None):
     """Fit actual serialized bytes AND characters, including all growing overhead.
 
     Splits are delivery ranges, not new evidence identities. UTF-8 boundaries and
@@ -327,7 +387,7 @@ def page_request(manifest, root_hash, purpose, notes, page, content, *, start=0,
         span = None if start == 0 and end == len(raw) else [start, end]
         from .request_context import check, RUNNER_RESERVE
         return (check(_request(manifest, root_hash, purpose, notes, page, part, receipts=receipts,
-                               task_contract=task_contract, page_range=span) + correction,
+                               task_contract=task_contract, page_range=span, wire_sizes=wire_sizes) + correction,
                       pending_metadata=RUNNER_RESERVE), span)
     try:
         return render(len(remaining))
@@ -586,6 +646,9 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                          'accepted evidence no longer validates (' + str(exc)[:200] + '); no inference; '
                          'the original evidence is preserved')
         needed = required_pages(active)
+        from .evidence_bundle import index_document
+        wire_sizes = ({p: len(json.dumps(read_page(source, active, p), ensure_ascii=True))-2
+                       for p in needed} if index_document(active) is not None else None)
         display_purpose, display_contract = (execution_task(purpose, scope), '') if view else (purpose, task_contract)
         if not needed and not manifest['documents']:
             raise DeliveryError('empty evidence package')
@@ -728,8 +791,9 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
             while True:
                 try:
                     ack = envelope(response, 'ack')
-                    allowance = note_allowance(active, notes, receipts, page, span[0] if span else 0)
-                    if not isinstance(ack.get('notes'), str) or len(ack['notes']) > allowance:
+                    allowance = note_allowance(active, notes, receipts, page, span[0] if span else 0, display_purpose, display_contract, wire_sizes)
+                    if (not isinstance(ack.get('notes'), str) or len(ack['notes']) > allowance or
+                            (wire_sizes is not None and note_wire_size(ack['notes']) > allowance)):
                         raise DeliveryError('judge notes exceed bounded transport; nothing was silently truncated')
                     if ack.get('ack') != page or ack.get('manifest') != bundle_hash:
                         raise DeliveryError('judge did not acknowledge the exact evidence page')
@@ -758,10 +822,10 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                     'Return ONLY this JSON shape, copying both identifiers exactly: '
                     + json.dumps({'ack': page, 'manifest': bundle_hash, 'notes': 'your notes about this page'})
                     + f'. Notes must be a string of at most '
-                    f'{note_allowance(active, notes, receipts, page, span[0] if span else 0)} characters.\n')
+                    f'{note_allowance(active, notes, receipts, page, span[0] if span else 0, display_purpose, display_contract, wire_sizes)} characters.\n')
                 retry_prompt, retry_span = page_request(active, bundle_hash, display_purpose, notes, page,
                     read_page(source, active, page), start=span[0] if span else 0,
-                    receipts=receipts, task_contract=display_contract, correction=correction)
+                    receipts=receipts, task_contract=display_contract, correction=correction, wire_sizes=wire_sizes)
                 # Reserve BEFORE inference. A crash cannot renew this allowance.
                 save(retry, {'limit': MAX_ACK_RETRIES, 'used': 1, 'scope': scope,
                              'failed_step': str(directory.relative_to(store)), **request,
@@ -874,9 +938,11 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                 if last['page'] == page and last.get('page_range') and not page_complete(last, active):
                     offset = last['page_range'][1]
             content = read_page(source, active, page)
+            if wire_sizes is not None and page not in wire_sizes:
+                wire_sizes[page] = len(json.dumps(content, ensure_ascii=True))-2
             while True:
                 prompt, span = page_request(active, bundle_hash, display_purpose, notes, page, content,
-                    start=offset, receipts=receipts, task_contract=display_contract)
+                    start=offset, receipts=receipts, task_contract=display_contract, wire_sizes=wire_sizes)
                 directory, step, response = page_call(prompt, page, span)
                 span = step.get('page_range')
                 ack = envelope(response, 'ack')
@@ -1314,6 +1380,10 @@ def _complete_at(request: bytes, offset: int, rel: str, raw: bytes) -> bool:
     if rest and not raw.endswith((b'\n', b'\r')) and not rest.startswith((b'\n', b'\r')):
         return False
     rest = rest.lstrip(b'\r\n')
+    omission = (rb'(?:Omitted from this listing: [0-9]+ files; complete paths and sources remain in the snapshot\.'
+                rb'|\(not inlined: [0-9]+ files; complete paths and sources remain in the snapshot\))')
+    if re.match(omission + rb'(?:[\r\n]+=== |$)', rest):
+        return True
     return not rest or rest.startswith((b'--- ', b'=== '))
 
 
@@ -1496,7 +1566,8 @@ def _transport(prompt, job, member, stage, runner, provider, model, out, timeout
         packed = pack_required(entries)
         # Retain original document ordering/identity for existing archive readers;
         # the added mandatory stream groups their exact bytes for delivery.
-        manifest = create_bundle(bundle_dir, artifact, packed[1:] + packed[:1], PAGE_BYTES)
+        from .evidence_bundle import create_delivery_bundle
+        manifest = create_delivery_bundle(bundle_dir, artifact, packed[1:] + packed[:1])
     original = _original_request(manifest)
     if (bundle_dir / 'sources' / original['sha256']).read_bytes() != original_prompt.encode('utf-8'):
         raise DeliveryError('original investigation request differs from the frozen bundle')

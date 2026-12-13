@@ -7,6 +7,7 @@ from pathlib import Path
 from . import evidence_delivery as delivery
 from .evidence_bundle import create_bundle, manifest_hash, load_bundle
 from .evidence_bundle import pack_required
+from .evidence_bundle import create_delivery_bundle, INDEX_LABEL
 from .snapshot import sha256_bytes
 from .evidence_sources import source_entries, changed_sources
 
@@ -129,7 +130,7 @@ def attach(db, job, rnd, *, per_judge=False):
     path=Path(rnd['evidence_path']).parent/'bundle-v2'
     error=None; root_hash=''
     try:
-        manifest=create_bundle(path,rnd['artifact'],pack_required(round_entries(db,job,rnd)),delivery.PAGE_BYTES)
+        manifest=create_delivery_bundle(path,rnd['artifact'],pack_required(round_entries(db,job,rnd)))
         root_hash=manifest_hash(manifest)
     except (ValueError,OSError,KeyError) as exc:
         error='INCOMPLETE evidence packaging: '+str(exc)
@@ -205,7 +206,7 @@ def inline_deliberation_prompt(db, job, rnd, member, own_review=None):
     # no replacement or normalization is ever applied to evidence bodies.
     entries, index = [], []
     aggregate_label = 'Complete changed UTF-8 and decoded source views'
-    originals = manifest['documents'][1:]
+    originals = [d for d in manifest['documents'][1:] if d['label'] != INDEX_LABEL]
     views = []
     for doc in originals:
         if doc['label'].startswith('Reviewed source: '):

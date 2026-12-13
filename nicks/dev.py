@@ -2389,6 +2389,41 @@ def review_brief(db, plan: dict, tasks: list[str], integ: dict | None = None) ->
     out = [f"Development Engine plan {plan['id']}: the ACCUMULATED change of task(s) {', '.join(tasks)} against the "
            f"plan's original base {plan['base_sha'][:12]}, implemented by Council workers and verified per task.",
            f"Feature: {plan['manifest'].get('feature', '')}"]
+    request = plan.get('request') or ''
+    out += ['Original user requirements (verbatim):\n' + request,
+            'Review the accumulated task scope and its relevant story obligations against these original requirements. '
+            'A narrower task list does not erase an omitted user requirement. Unrelated stories remain outside this '
+            'review; flag scope conflicts rather than inventing additional work.']
+    obligations = {}
+    def obligation(text, location):
+        if text and text in request:
+            offset = len(request[:request.index(text)].encode('utf-8'))
+            return f'See original user requirements at UTF-8 bytes {offset}:{offset+len(text.encode("utf-8"))} (same exact text).'
+        if text in obligations:
+            return 'See ' + obligations[text] + ' (same exact text).'
+        obligations[text] = location
+        return text
+    accepted = (plan.get('detail') or {}).get('intake')
+    if accepted:
+        from .intake import specification
+        value = json.loads(specification(dict(accepted, status='accepted'), request))
+        out.append('Approved feature specification SHA256: ' + accepted['spec_id'])
+        for key, items in value.items():
+            if key == 'original_request':
+                continue  # identical original request was validated and delivered above
+            if isinstance(items, list) and all(isinstance(item, str) for item in items):
+                for i, item in enumerate(items, 1):
+                    label = f'approved {key} {i}'
+                    out.append(label + ': ' + obligation(item, label))
+            else:
+                out.append('approved ' + key + ': ' + json.dumps(items, ensure_ascii=False))
+    stories = {specs[tid]['spec']['story'] for tid in tasks}
+    for story in plan['manifest'].get('stories', []):
+        if story['id'] in stories:
+            out.append(f"Story {story['id']}: {story.get('title', '')}")
+            for i, item in enumerate(story.get('acceptance', []), 1):
+                label = f"story {story['id']} acceptance {i}"
+                out.append(label + ': ' + obligation(item, label))
     if (plan.get('detail') or {}).get('rework'):
         from .rework import brief
         out.append(brief(plan['detail']['rework']))
@@ -2403,8 +2438,10 @@ def review_brief(db, plan: dict, tasks: list[str], integ: dict | None = None) ->
         t = specs[tid]
         r = t.get("result") or {}
         out.append(f"Task {tid} ({r.get('model') or r.get('worker') or '?'}): {t['spec']['goal']}")
-        out += [f"  - acceptance: {a}" for a in t["spec"]["acceptance"]]
+        out += ['  - acceptance: ' + obligation(a, f'task {tid} acceptance {i}')
+                for i, a in enumerate(t['spec']['acceptance'], 1)]
         out.append(f"  - permitted scope: {', '.join(t['spec']['scope'])}")
+        out.append('  - out of scope: ' + '; '.join(t['spec'].get('out_of_scope', [])))
         if t['spec'].get('acceptance_history'):
             if compact:
                 out.append('Prior acceptance obligations for this correction (not superseded by its narrower goal): '

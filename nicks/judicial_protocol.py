@@ -242,8 +242,9 @@ def packet(db, job, rnd, *, create=False):
     if path.exists() and path.read_bytes() != raw:
         raise ValueError('interrupted peer packet differs; originals retained')
     # create_bundle validates an existing bundle rather than replacing its contents.
-    manifest = create_bundle(folder/'peer-bundle', rnd['artifact'],
-                             [{'label':'Immutable final shared peer packet', 'data':raw}], delivery.PAGE_BYTES)
+    from .evidence_bundle import create_delivery_bundle
+    manifest = create_delivery_bundle(folder/'peer-bundle', rnd['artifact'],
+                             [{'label':'Immutable final shared peer packet', 'data':raw}])
     if not path.exists():
         path.write_bytes(raw)
     db.execute('INSERT INTO nq_peer_packets(job_id,round,artifact,path,body,sha256,manifest_sha256) VALUES (?,?,?,?,?,?,?)',

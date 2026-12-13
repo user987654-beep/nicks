@@ -305,14 +305,25 @@ class BallotRecoveryTests(unittest.TestCase):
             captured.append(kwargs['deadline'])
             raise StopBeforeInference
 
+        for version in (2, 3):
+            with self.subTest(delivery_version=version):
+                self.clock.return_value = 1050
+                with patch.object(judicial_protocol, 'packet', side_effect=packet), \
+                     patch.object(judicial_evidence, 'bundle_row', return_value={'delivery_version': version}), \
+                     patch.object(judicial_evidence.delivery, 'fits_execution_budget', return_value=False), \
+                     patch('nicks.evil._new_run', return_value={'dir': str(self.root)}), \
+                     patch.object(judicial_evidence.time, 'monotonic', return_value=2000), \
+                     patch.object(judicial_evidence.delivery, 'run', side_effect=run), \
+                     self.assertRaises(StopBeforeInference):
+                    judicial_evidence.final_response(self.db, job, self.rounds[2], 'good', runner, 'role', 'model', seconds, 'purpose')
+        self.assertEqual(captured, [2005, 2005])
+        self.clock.return_value = 1050
         with patch.object(judicial_protocol, 'packet', side_effect=packet), \
-             patch.object(judicial_evidence, 'bundle_row', return_value=True), \
-             patch('nicks.evil._new_run', return_value={'dir': str(self.root)}), \
-             patch.object(judicial_evidence.time, 'monotonic', return_value=2000), \
-             patch.object(judicial_evidence.delivery, 'run', side_effect=run), \
-             self.assertRaises(StopBeforeInference):
+             patch.object(judicial_evidence, 'bundle_row', return_value={'delivery_version': 3}), \
+             patch.object(judicial_evidence.delivery, 'fits_execution_budget', return_value=True), \
+             patch.object(nq, '_execute') as execute:
             judicial_evidence.final_response(self.db, job, self.rounds[2], 'good', runner, 'role', 'model', seconds, 'purpose')
-        self.assertEqual(captured, [2005])
+        self.assertEqual(execute.call_args.args[-1], 5)  # inline also charges packet preparation
 
     def test_array_assessments_remain_invalid_no_parser_relaxation(self):
         from nicks.rework import parse_ballot

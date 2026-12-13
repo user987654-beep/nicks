@@ -340,13 +340,18 @@ class ReviewExecutor:
         running: set[str] = set()
         used: Counter = Counter()
         multi = {rid for rid, r in self.router.routes.items() if r.multi}
+        def slot_output_failure(a):
+            return (getattr(self, 'strict', False) and a['route'] in multi
+                    and a['error_class'] in ('empty', 'unusable'))
+        def hard_failure(a):
+            return (POLICY.get(a['error_class'] or '', ('route',))[0] in ('job', 'quarantine')
+                    and not slot_output_failure(a))
         def failed_here(a):
             if a["slot"] != slot or a["status"] != "failed":
                 return False
-            scope = POLICY.get(a["error_class"] or "", ("route",))[0]
             # A new resume may retry recovered subscription capacity. Current-run
             # failures and terminal job/quarantine failures still stay excluded.
-            return a["route"] not in multi or a["id"] not in self.prior_attempt_ids or scope in ("job", "quarantine")
+            return a["route"] not in multi or a["id"] not in self.prior_attempt_ids or hard_failure(a)
         for a in self.db.attempts(job_id):
             if a["status"] == "ok":
                 if a["route"] not in multi:
@@ -360,7 +365,7 @@ class ReviewExecutor:
                     running.add(a["route"])
             elif failed_here(a):
                 excl.add(a["route"])          # this slot already tried it
-            elif a["status"] == "failed" and POLICY.get(a["error_class"] or "", ("route",))[0] in ("job", "quarantine"):
+            elif a["status"] == "failed" and hard_failure(a):
                 excl.add(a["route"])
             if a["status"] == "running":
                 used[a["diversity_key"]] += 1  # in-flight reviews count towards diversity too
@@ -369,7 +374,7 @@ class ReviewExecutor:
         hard = set()
         for a in self.db.attempts(job_id):  # a route can be both running elsewhere and hard-excluded here
             if (a["status"] == "ok" and a["route"] not in multi) or failed_here(a) or (
-                    a["status"] == "failed" and POLICY.get(a["error_class"] or "", ("route",))[0] in ("job", "quarantine")):
+                    a["status"] == "failed" and hard_failure(a)):
                 hard.add(a["route"])
         return excl, used, running - hard
 
@@ -654,6 +659,8 @@ class ReviewExecutor:
             self.db.set_slot(job_id, slot, "pending")
             return True
         action = self.router.record_failure(route, res.error_class or "transient", res.error or "", res.retry_after)
+        if self.strict and route.multi and res.error_class in ('empty', 'unusable'):
+            action = 'failed slot may retry its assigned model on explicit resume within the saved attempt budget'
         notes = "; ".join([action, *res.notes])
         self.db.finish_attempt(attempt_id, status="failed", error_class=res.error_class, error=res.error,
                                action=notes, **fields)

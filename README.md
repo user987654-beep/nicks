@@ -4,6 +4,8 @@
 
 Council of Nicks builds and reviews software with independent AI agents, automated verification, and a three-judge verdict.
 
+Version 0.4.9 reduces repeated evidence metadata with requestable, hash-verified indexes and adapts page delivery to each reviewer’s serialized request budget. Explicit resume can retry an empty or unusable strict review with its assigned model and remaining attempt budget. Reviewers and judges receive original requirements, the approved specification and relevant story acceptance criteria alongside task criteria.
+
 Run every workflow—guided, unattended delivery, rework, and competing implementations—from Claude Code, Codex CLI or Google Antigravity. Choose any combination of your Claude, ChatGPT/Codex and Google Antigravity subscriptions independently of the host.
 
 ## Meet the Nicks

@@ -16,6 +16,53 @@ class EvidenceError(ValueError):
     """Invalid evidence, bundle structure, or integrity check."""
 
 
+INDEX_LABEL = 'Complete original document index (requestable, v1)'
+
+
+def index_bytes(documents):
+    return json.dumps([{'id': d['id'], 'label': d['label'], 'bytes': d['size_bytes'],
+                       'sha256': d['sha256'], 'encoding': d['encoding'], 'pages': d['pages'],
+                       'required': d['required']} for d in documents],
+                      ensure_ascii=True, separators=(',', ':')).encode('utf-8')
+
+
+def index_document(manifest):
+    matches = [(i, d) for i, d in enumerate(manifest['documents']) if d['label'] == INDEX_LABEL]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise EvidenceError('ambiguous requestable document index')
+    i, doc = matches[0]
+    raw = index_bytes(manifest['documents'][:i])
+    if (doc['required'] or doc['encoding'] != 'utf-8' or
+            doc['sha256'] != _digest(raw) or doc['size_bytes'] != len(raw)):
+        raise EvidenceError('requestable index differs from original document identities')
+    return i, doc
+
+
+def create_delivery_bundle(destination, artifact, entries):
+    """Keep originals whole; fit their delivered ranges to each actual request.
+
+    Physical pages are immutable identities, not request-size assumptions. A
+    whole original avoids short tail calls caused by fixed page boundaries.
+    page_request fits serialized bytes, notes and headroom for each judge.
+    Existing immutable layouts (including interrupted creation) stay pinned.
+    """
+    path = Path(destination)/'manifest.json'
+    if path.exists():
+        previous = json.loads(path.read_bytes())
+        page_bytes, indexed = previous['page_bytes'], index_document(previous) is not None
+    else:
+        from .request_context import LIMIT, HEADROOM, RUNNER_RESERVE
+        # A later task_evidence view inherits these boundaries. Small originals
+        # must not force that task into tiny pages. The floor is the largest
+        # reachable payload budget; each judge's actual request still fits its
+        # own ceiling. Base64 bounds the size of every existing original.
+        page_bytes = max([LIMIT-HEADROOM-RUNNER_RESERVE] + [4*((len(e['data'])+2)//3) for e in entries])
+        indexed = True
+    return create_bundle(destination, artifact, entries, page_bytes, requestable_index=indexed)
+
+
 def _canonical(value: dict) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
@@ -89,7 +136,8 @@ def pack_required(entries: list[dict]) -> list[dict]:
             [dict(entry, required=False) for entry in entries])
 
 
-def create_bundle(destination: Path, artifact: str, entries: list[dict], page_bytes: int = 120000) -> dict:
+def create_bundle(destination: Path, artifact: str, entries: list[dict], page_bytes: int = 120000,
+                  *, requestable_index=False) -> dict:
     destination = Path(destination)
     if not isinstance(artifact, str) or not artifact:
         raise EvidenceError("artifact must be a non-empty string")
@@ -97,6 +145,13 @@ def create_bundle(destination: Path, artifact: str, entries: list[dict], page_by
         raise EvidenceError("page_bytes must be a positive integer")
     if not isinstance(entries, list):
         raise EvidenceError("entries must be a list")
+    entries = list(entries)
+    original_count = len(entries)
+    indexed_layout = requestable_index or any(isinstance(e, dict) and e.get('label') == INDEX_LABEL for e in entries)
+    if requestable_index and any(isinstance(e, dict) and e.get('label') == INDEX_LABEL for e in entries):
+        raise EvidenceError('reserved document index label')
+    if requestable_index and not entries:
+        entries.append({'label': INDEX_LABEL, 'data': index_bytes([]), 'required': False})
     manifest = {"version": 1, "artifact": artifact, "page_bytes": page_bytes,
                 "documents": [], "pages": []}
     pages_by_hash: dict[str, bytes] = {}
@@ -116,13 +171,24 @@ def create_bundle(destination: Path, artifact: str, entries: list[dict], page_by
             payload = base64.b64encode(raw).decode("ascii")
         doc_pages = []
         if payload:
-            for chunk in _page_chunks(payload, page_bytes):
+            chunks = _page_chunks(payload, page_bytes)
+            if indexed_layout and page_bytes > 240000 and len(payload.encode('utf-8')) > 240000:
+                # Preserve exact repeated-page reuse from historical deliveries.
+                # Otherwise keep the original whole for adaptive request ranges.
+                historical = _page_chunks(payload, 240000)
+                if len(set(historical)) < len(historical):
+                    chunks = historical
+            for chunk in chunks:
                 page_id = _digest(chunk)
                 pages_by_hash[page_id] = chunk
                 doc_pages.append(page_id)
         manifest["documents"].append({"id": f"d{i:04d}", "label": entry["label"], "sha256": _digest(raw),
                                       "size_bytes": len(raw), "encoding": encoding, "required": required,
                                       "pages": doc_pages})
+        if requestable_index and i == original_count:
+            # Appending after originals preserves their IDs, page identities and
+            # ordering. The index is itself immutable, requestable evidence.
+            entries.append({'label': INDEX_LABEL, 'data': index_bytes(manifest['documents']), 'required': False})
     manifest["pages"] = [{"id": page_id, "size_bytes": len(data)}
                          for page_id, data in sorted(pages_by_hash.items())]
     manifest_data = _canonical(manifest)
@@ -191,6 +257,7 @@ def _validate_schema(m: dict) -> None:
             raise EvidenceError("invalid document encoding or required flag")
         if not isinstance(d["pages"], list) or any(not _hex(p) for p in d["pages"]):
             raise EvidenceError("invalid document page references")
+    index_document(m)
     for p in m["pages"]:
         if not isinstance(p, dict) or set(p) != {"id", "size_bytes"} or not _hex(p["id"]):
             raise EvidenceError("malformed page record")
