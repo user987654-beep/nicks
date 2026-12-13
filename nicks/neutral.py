@@ -40,7 +40,8 @@ from . import telemetry
 from .runner import base_env, run_supervised
 from .sandbox import SandboxUnavailable, bwrap_path, wrap
 
-PROVIDERS = ("anthropic", "openai")
+PROVIDERS = ("anthropic", "openai", "google")
+ENGINE_NAMES = {"anthropic": "Claude.ai", "openai": "ChatGPT", "google": "Google Antigravity"}
 # How long a model or provider sits out after an execution failure (seconds); scope "neutral:<provider>[/<model>]".
 FAILURE_COOLDOWN = {"auth": ("provider", 6 * 3600), "quota": ("provider", 1800), "billing": ("provider", 10 ** 9),
                     "isolation": ("provider", 10 ** 9), "unavailable": ("model", 6 * 3600),
@@ -157,6 +158,33 @@ def provider_statuses(db, settings) -> dict[str, ProviderStatus]:
         except EvilUnavailable as exc:
             so.reason = str(exc)
     out["openai"] = so
+    # google (Antigravity): Gemini families from agy's live model list at the strong-role effort, newest first
+    sg = ProviderStatus("google", False, "")
+    google_models = []
+    if not allows(settings, "antigravity"):
+        sg.reason = "excluded by subscription profile"
+    else:
+        from .antigravity import AntigravityUnavailable, agy_bin, agy_catalog, check_agy_subscription, expand
+        if not Path(agy_bin()).exists():
+            sg.reason = "Antigravity CLI (agy) not found"
+        elif not settings.sandbox or not bwrap_path():
+            sg.reason = "Antigravity runs only inside the bubblewrap jail (sandbox disabled or bwrap missing)"
+        else:
+            try:
+                sg.reason = f"Google Antigravity subscription ({check_agy_subscription()} login)"
+                gcat = agy_catalog()
+                if gcat is None:       # never dispatch on an unknown model list
+                    sg.reason += "; model list unavailable"
+                else:
+                    sg.available = True
+                    for entry in settings.neutral_google_models:
+                        hits = expand(entry, gcat, settings.google_strong_effort)
+                        if not hits:
+                            sg.skipped[entry] = "no Gemini model of this entry in Antigravity's model list for this login"
+                        google_models += [m for m in hits if m not in google_models]
+            except AntigravityUnavailable as exc:
+                sg.reason = str(exc)
+    out["google"] = sg
     from . import billing
     from .policy import expand_models, high_usage_block, is_family, openai_models
     openai_entries = openai_models(settings)
@@ -168,8 +196,9 @@ def provider_statuses(db, settings) -> dict[str, ProviderStatus]:
     selectable = expand_models(openai_entries, listed or [])
     hidden = [m for m in expand_models([e for e in openai_entries if is_family(e)], catalog or [])
               if m not in selectable]
-    for prov, status, models in (("anthropic", st, allow), ("openai", so, selectable + hidden)):
-        if not allows(settings, prov):
+    for prov, status, models in (("anthropic", st, allow), ("openai", so, selectable + hidden),
+                                 ("google", sg, google_models)):
+        if not allows(settings, {"openai": "codex", "anthropic": "claude", "google": "antigravity"}[prov]):
             status.available, status.reason = False, "excluded by subscription profile"
         pb = _blocked(db, f"neutral:{prov}")
         if pb:
@@ -203,21 +232,37 @@ def provider_statuses(db, settings) -> dict[str, ProviderStatus]:
 
 # --------------------------------------------------------------------------- selection
 
+def eligible_models(settings, statuses, exclude=()) -> dict[str, list[str]]:
+    """{provider: models} Neutral Nick may be drawn from (available providers, role_models restriction applied)."""
+    eligible = {p: [m for m in st.models if m not in exclude] for p, st in statuses.items() if st.available}
+    if "neutral" in settings.role_models:
+        specs = settings.role_models["neutral"]
+        from .policy import PROVIDER_OF, provider_matches
+        eligible = {p: [m for m in ms if any(PROVIDER_OF.get(x["provider"], x["provider"]) == p
+                                             and provider_matches(p, x["model"], m) for x in specs)]
+                    for p, ms in eligible.items()}
+    return {p: ms for p, ms in eligible.items() if ms}
+
+
 def select(db, job_id: str, settings, *, avoid: set[str], exclude: set[str] | None = None, reason: str = "initial",
            replaces_run: str | None = None, failure: str | None = None, force_provider: str | None = None,
-           rng=None) -> dict:
+           assigned: dict | None = None, exclude_providers=(), rng=None) -> dict:
+    """Draw Neutral Nick's provider (uniformly) and model. ``exclude_providers``: providers that refused this job's
+    evidence (a safety-filter refusal moves Neutral off the provider, not merely off the model). ``assigned`` ({"provider", "strict"}) is the job's
+    judicial assignment (nicks/nickquisition.py): the draw uses that provider; with ``strict`` (each provider one judge)
+    it never moves elsewhere, otherwise it falls back to the other eligible providers when the assigned one has no
+    eligible model."""
     rng = rng or secrets.SystemRandom()
     statuses = provider_statuses(db, settings)
     exclude = exclude or set()
-    eligible = {p: [m for m in s.models if m not in exclude] for p, s in statuses.items() if s.available}
-    if "neutral" in settings.role_models:
-        specs = settings.role_models["neutral"]
-        from .policy import matches
-        eligible = {p: [m for m in ms if any(
-            {"codex": "openai", "claude": "anthropic"}.get(x["provider"], x["provider"]) == p
-            and matches(x["model"], m) for x in specs)] for p, ms in eligible.items()}
-    eligible = {p: ms for p, ms in eligible.items() if ms}
+    eligible = {p: ms for p, ms in eligible_models(settings, statuses, exclude).items() if p not in exclude_providers}
     notes = []
+    if exclude_providers:
+        notes.append("excluded after a safety-filter refusal: " + ", ".join(sorted(exclude_providers)))
+    if force_provider and assigned and assigned.get("strict") and force_provider != assigned.get("provider") \
+            and assigned.get("provider") not in exclude_providers:
+        raise NeutralUnavailable(f"the job's judicial assignment gives Neutral Nick {assigned.get('provider')} (one "
+                                 f"judge per provider); --provider {force_provider} would break it")
     if force_provider:
         if force_provider not in eligible:
             from .policy import role_model_notes
@@ -226,17 +271,29 @@ def select(db, job_id: str, settings, *, avoid: set[str], exclude: set[str] | No
         providers = [force_provider]
         reason = "operator-forced" if reason == "initial" else reason
         notes.append(f"provider forced by the operator ({force_provider}); not a random provider draw")
+    elif assigned and assigned.get("provider") in eligible:
+        providers = [assigned["provider"]]
+        notes.append(f"provider {assigned['provider']} from the job's judicial assignment (one judge per provider)"
+                     if assigned.get("strict") else f"provider {assigned['provider']} from the job's judicial assignment")
+    elif assigned and assigned.get("strict"):
+        p = assigned.get("provider")
+        raise NeutralUnavailable(f"the judicial assignment gives Neutral Nick {p}, which has no eligible model now "
+                                 f"({statuses[p].reason if p in statuses else 'unknown provider'}); each provider "
+                                 "judges once, so Neutral does not move to another provider: resume the job when it "
+                                 "is available again")
     else:
         providers = sorted(eligible)
+        if assigned:
+            notes.append(f"assigned provider {assigned.get('provider')} has no eligible model; drawn among the others")
     if not providers:
         from .policy import role_model_notes
         raise NeutralUnavailable("no eligible Neutral Nick provider: " +
                                  "; ".join([f"{p}: {s.reason or 'no models'}" for p, s in statuses.items()]
                                            + role_model_notes(settings, "neutral")))
     if len(eligible) == 1 and not force_provider:
-        other = next(p for p in PROVIDERS if p not in eligible)
-        notes.append(f"reduced provider diversity: only {providers[0]} is eligible ({other}: "
-                     f"{statuses[other].reason or 'no eligible models'})")
+        others = [p for p in PROVIDERS if p not in eligible]
+        notes.append(f"reduced provider diversity: only {providers[0]} is eligible (" + "; ".join(
+            f"{o}: {(statuses[o].reason if o in statuses else '') or 'no eligible models'}" for o in others) + ")")
     provider = rng.choice(providers)
     models = sorted(eligible[provider])
     preferred = [m for m in models if m not in avoid]
@@ -532,8 +589,38 @@ def neutral_runs(db, job_id: str) -> list[dict]:
     return db.adversary_runs(job_id, "review", member="neutral")
 
 
+def _refused(db, job_id: str, assigned: dict | None) -> set[str]:
+    """Providers whose Neutral run refused this job's evidence. Under a judicial assignment, moving off the assigned
+    provider is recorded as a replacement in judicial-assignment.json. Jobs without a strict (one judge per provider)
+    assignment keep the original per-model fallback (empty set)."""
+    if not (assigned and assigned.get("strict")):
+        return set()
+    runs = {r["id"]: r for r in neutral_runs(db, job_id)}
+    refused = {sel["provider"] for sel in db.neutral_selections(job_id)
+               if runs.get(sel["run_id"], {}).get("error_class") == "refused"}
+    if assigned.get("provider") in refused:
+        from .nickquisition import record_replacement
+        record_replacement(job_id, "neutral", "review", refused)
+    return refused
+
+
+def _delivery_progress(job_id, selection) -> bool:
+    """Whether the selection's bounded review already has acknowledged evidence pages to resume."""
+    from .evidence_delivery import delivery_progress
+    return delivery_progress(job_id, "neutral", "review", selection["provider"], selection["model"])
+
+
+def _stay(job_assignment, assigned, selection):
+    """Under a strict assignment an availability failure never moves Neutral to another provider: it stays on the
+    current selection's provider (the assigned one, or the replacement a refusal moved it to) and is retried on
+    resume. Other jobs keep their assignment (or none) as before."""
+    if job_assignment and job_assignment.get("strict"):
+        return {"provider": selection["provider"], "strict": True}
+    return assigned
+
+
 def review(db, job_id: str, settings, runners: dict, *, good_model: str | None = None,
-           force_provider: str | None = None, rng=None, log=lambda m: None) -> dict:
+           force_provider: str | None = None, assigned: dict | None = None, rng=None, log=lambda m: None) -> dict:
     """Run (or reuse) Neutral Nick's blind review for a job. Never redraws after a successful review."""
     with job_lock(job_id):
         done = [r for r in neutral_runs(db, job_id) if r["status"] == "ok"]
@@ -548,20 +635,59 @@ def review(db, job_id: str, settings, runners: dict, *, good_model: str | None =
         prompt, prompt_notes = frozen_neutral_prompt(job, settings)
         evil_models = {r["model"] for r in db.adversary_runs(job_id, member="evil") if r["model"] and r["model"] != "codex default"}
         avoid = evil_models | ({good_model} if good_model else set())
+        from .evil import reached_no_model
         failed = {r["model"] for r in neutral_runs(db, job_id) if r["status"] == "failed"
-                  and r["error_class"] not in ("billing_gate", "evidence")}            # a gate refusal says nothing about the model
+                  and r["error_class"] not in ("billing_gate", "evidence")             # a gate refusal says nothing about the model
+                  and not reached_no_model(r)                 # nor does a rejection before any model received it
+                  and not (assigned and assigned.get("strict") and r["error_class"] not in ("unusable", "refused"))}
+        # (Under a strict assignment an availability failure is retried on resume once its cooldown has passed: the
+        # assigned provider may have a single eligible model.)
+        job_assignment = assigned                    # kept: refusals are collected even after `assigned` is cleared
+        refused_providers = _refused(db, job_id, job_assignment)
+        if assigned and assigned.get("provider") in refused_providers:
+            assigned = None                          # it refused this evidence: never reinstated
+        unusable = {r["model"] for r in neutral_runs(db, job_id) if r["status"] == "failed"
+                    and r["error_class"] == "unusable"}
+
+        retried = []
+
+        def resume_select(*a, exclude=None, **kw):
+            # Strict: an unusable answer is no refusal, so when unusable answers have used up the seat's eligible
+            # models, this resume makes one fresh attempt on them (within the assignment) instead of stranding
+            # Neutral. Within one session a second unusable answer still ends the attempt (the loop's own select).
+            try:
+                return select(*a, exclude=exclude, **kw)
+            except NeutralUnavailable:
+                if not (job_assignment and job_assignment.get("strict")) or not (set(exclude or ()) & unusable):
+                    raise
+                chosen = select(*a, exclude=set(exclude) - unusable, **kw)
+                if chosen["model"] in unusable:
+                    # A fresh bounded delivery: the completed one would only replay the rejected answer.
+                    from .evidence_delivery import new_generation
+                    new_generation(job_id, "neutral", "review", chosen["provider"], chosen["model"])
+                retried.append(chosen)
+                return chosen
         sels = db.neutral_selections(job_id)
         if sels and (sels[-1]["run_id"] is None or
                      next((r for r in neutral_runs(db, job_id) if r["id"] == sels[-1]["run_id"]), {}).get("status") == "interrupted" or
-                     next((r for r in neutral_runs(db, job_id) if r["id"] == sels[-1]["run_id"]), {}).get("error_class") == "evidence"):
-            sel = sels[-1]                           # same draw, retried after an interruption: no redraw
+                     next((r for r in neutral_runs(db, job_id) if r["id"] == sels[-1]["run_id"]), {}).get("error_class") == "evidence" or
+                     (reached_no_model(next((r for r in neutral_runs(db, job_id) if r["id"] == sels[-1]["run_id"]),
+                                            {"status": None, "dir": "/nonexistent"}))
+                      and _delivery_progress(job_id, sels[-1]))):
+            # Same draw after an interruption, or after a call no model received (e.g. a lost login) once pages were
+            # acknowledged: no redraw, so the bounded delivery resumes in its own store instead of re-sending them to
+            # another model. Without delivery progress the normal fallback draw applies.
+            sel = sels[-1]
             log(f"reusing selection #{sel['id']} ({sel['provider']}/{sel['model']}) after interrupted evidence delivery")
         elif sels:
             last = next(r for r in neutral_runs(db, job_id) if r["id"] == sels[-1]["run_id"])
-            sel = select(db, job_id, settings, avoid=avoid, exclude=failed, reason="fallback", replaces_run=last["id"],
-                         failure=f"{last['error_class']}: {last['error']}", rng=rng)
+            sel = resume_select(db, job_id, settings, avoid=avoid, exclude=failed, reason="fallback", replaces_run=last["id"],
+                         failure=f"{last['error_class']}: {last['error']}", force_provider=force_provider,
+                         assigned=None if last["error_class"] == "refused" else _stay(job_assignment, assigned, sels[-1]),
+                         exclude_providers=refused_providers, rng=rng)
         else:
-            sel = select(db, job_id, settings, avoid=avoid, exclude=failed, force_provider=force_provider, rng=rng)
+            sel = resume_select(db, job_id, settings, avoid=avoid, exclude=failed, force_provider=force_provider,
+                         assigned=assigned, exclude_providers=refused_providers, rng=rng)
         from .runner import INJECTED_TOOLCALLS, FaultPlan
         faults = FaultPlan(os.environ.get("NICKS_FAULTS"))     # e.g. "neutral/anthropic/*=unusable" (demos, tests)
         attempts = 0
@@ -570,7 +696,7 @@ def review(db, job_id: str, settings, runners: dict, *, good_model: str | None =
             log(f"selection #{sel['id']}: {sel['provider']}/{sel['model']} ({sel['reason']})"
                 + (f" [{sel['notes']}]" if sel["notes"] else ""))
             runner = runners[sel["provider"]]
-            engine = f"{runner.version()} ({'Claude.ai' if sel['provider'] == 'anthropic' else 'ChatGPT'} subscription)"
+            engine = f"{runner.version()} ({ENGINE_NAMES.get(sel['provider'], sel['provider'])} subscription)"
             run = _new_run(db, job_id, "review", engine, sel["model"], prompt, None, member="neutral")
             db.execute("UPDATE neutral_selections SET run_id=? WHERE id=?", (run["id"], sel["id"]))
             fault = faults.take(f"neutral/{sel['provider']}/{sel['model']}")
@@ -586,7 +712,7 @@ def review(db, job_id: str, settings, runners: dict, *, good_model: str | None =
                                      error=f"{fault} (injected by NICKS_FAULTS; provider not contacted)")
                 else:
                     from .evidence_delivery import transport
-                    if sel["provider"] != "anthropic": runner.model = sel["model"]
+                    if sel["provider"] == "openai": runner.model = sel["model"]
                     res = transport(prompt, job, "neutral", "review", runner, sel["provider"], sel["model"],
                                     Path(run["dir"]), settings.neutral_timeout)
             except (NeutralUnavailable, EvilUnavailable) as exc:
@@ -611,13 +737,28 @@ def review(db, job_id: str, settings, runners: dict, *, good_model: str | None =
                 # Packaging/receipt failure is not model unavailability. Keep this
                 # draw and its durable delivery/retry state for explicit recovery.
                 break
+            if res.dispatch_state == "pre-inference-rejected":
+                from .evidence_delivery import delivery_progress
+                if delivery_progress(job_id, "neutral", "review", sel["provider"], sel["model"]):
+                    # This model already acknowledged evidence pages and no model received the failed call (e.g. a
+                    # lost login): keep the draw so a resume continues its delivery, instead of re-sending the
+                    # acknowledged pages to another model now.
+                    log(f"run {run['id']} was rejected before inference mid-delivery; the draw is kept for resume")
+                    break
             _record_failure(db, sel["provider"], sel["model"], res.error_class or "runtime", res.error or "")
             if attempts >= settings.neutral_max_attempts:
                 break
             failed.add(sel["model"])
             try:
+                # A safety-filter refusal may move Neutral to another provider (no conclusion exists yet); any
+                # other failure stays within the assignment.
                 sel = select(db, job_id, settings, avoid=avoid, exclude=failed, reason="fallback",
-                             replaces_run=run["id"], failure=f"{res.error_class}: {res.error}", rng=rng)
+                             replaces_run=run["id"], failure=f"{res.error_class}: {res.error}",
+                             assigned=None if res.error_class == "refused" else _stay(job_assignment, assigned, sel),
+                             exclude_providers=(refused_providers := refused_providers | _refused(db, job_id, job_assignment)),
+                             rng=rng)
+                if assigned and assigned.get("provider") in refused_providers:
+                    assigned = None
             except NeutralUnavailable as exc:
                 log(str(exc))
                 break
@@ -644,7 +785,7 @@ def probe(db, settings, runners: dict, providers: list[str] | None = None) -> li
             for m in st.models:
                 out = Path(td) / f"{prov}-{m}"
                 try:
-                    if prov == "anthropic":
+                    if prov in ("anthropic", "google"):
                         r = runners[prov].run(m, "Reply with exactly the word PONG.", snap, out, 180)
                     else:
                         runners[prov].model = m

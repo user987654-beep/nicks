@@ -83,6 +83,8 @@ def round_entries(db, job, rnd):
     for member, stage in [('good','investigation'),('evil','attack'),('evil','challenge'),('neutral','review')]:
         runs=[r for r in db.adversary_runs(job['id'],stage,member=member)
               if r['status']=='ok' and (r['finished_at'] or 0)<=cutoff]
+        if (member, stage) == ('evil', 'challenge') and parts[6][3].strip() == __import__('nicks.judicial_protocol', fromlist=['x']).REFUSED_CHALLENGE:
+            runs = []   # the current challenge was refused: an older decision's challenge never stands in for it
         if runs:
             r=runs[-1];raw=(Path(r['dir'])/'response.txt').read_bytes()
             if r['response_sha256'] and sha256_bytes(raw)!=r['response_sha256']:
@@ -191,14 +193,16 @@ def deliberation(db,job,rnd,member,runner,provider,model,out,timeout,own_review=
             raise ValueError('historical delivery bundles are read-only')
         if purpose is None:
             purpose=deliberation_purpose(rnd,member,own_review,job=job)
-        if member=='neutral' and provider!='anthropic':
+        if member=='neutral' and provider=='openai':
             from .evil import CodexRunner
             runner=CodexRunner(sandbox=runner.sandbox,model=model,binary=runner.binary,
                                sandbox_extra_ro=runner.extra_ro,sandbox_extra_rw=runner.extra_rw)
         scope=delivery.digest((provider+':'+str(model)).encode())[:16]
         store=Path(rnd['evidence_path']).parent/'delivery'/member/scope
         deadline=time.monotonic()+timeout
-        return delivery.run(Path(row['manifest_path']).parent,row['manifest_sha256'],rnd['artifact'],store,purpose,
+        from .request_context import execution_limit
+        with execution_limit(delivery.frozen_limit(store, delivery.reachable_providers(runner, provider))):
+          return delivery.run(Path(row['manifest_path']).parent,row['manifest_sha256'],rnd['artifact'],store,purpose,
                             lambda p,d: delivery.invoke_existing(runner,provider,model,p,Path(job['snapshot']['snapshot_dir']),d,max(1,deadline-time.monotonic()),bounded=True),
                             identity=lambda:getattr(runner,'provider',provider),
                             restore_identity=lambda identity:delivery.pin_runner(runner,identity),output=out,deadline=deadline,
@@ -279,19 +283,23 @@ def final_response(db, job, rnd, member, runner, provider, model, timeout, purpo
     prompt = purpose+'\n\n=== FINAL SHARED PEER PACKET '+row['sha256']+' START ===\n'+value['shared']+'\n=== FINAL SHARED PEER PACKET END ==='
     # A scaled investigation remains scaled at final response. Inline finals use
     # the identical shared text; role instructions/own notes stay outside it.
-    bounded = bool(bundle_row(db,job['id'],rnd['round'])) or not delivery.fits_execution_budget(prompt)
+    from .request_context import execution_limit
+    scope=delivery.digest((provider+':'+str(model)).encode())[:16]
+    store=Path(rnd['evidence_path']).parent/'final-delivery'/member/scope
+    limit = delivery.frozen_limit(store, delivery.reachable_providers(runner, provider))
+    with execution_limit(limit):        # inline only if every provider this judge may reach accepts it whole
+        bounded = bool(bundle_row(db,job['id'],rnd['round'])) or not delivery.fits_execution_budget(prompt)
     if not bounded:
         return nq._execute(db, job, member, f"nq{rnd['round']}-vote", prompt, runner, provider, model, timeout)
     run = _new_run(db, job['id'], f"nq{rnd['round']}-vote", runner.version()+' (bounded subscription)',
                    model, purpose, None, member=member)
-    if member == 'neutral' and provider != 'anthropic':
+    if member == 'neutral' and provider == 'openai':
         from .evil import CodexRunner
         runner=CodexRunner(sandbox=runner.sandbox,model=model,binary=runner.binary,
                            sandbox_extra_ro=runner.extra_ro,sandbox_extra_rw=runner.extra_rw)
-    scope=delivery.digest((provider+':'+str(model)).encode())[:16]
-    store=Path(rnd['evidence_path']).parent/'final-delivery'/member/scope
     deadline=time.monotonic()+timeout
-    result=delivery.run(Path(row['path']).parent/'peer-bundle',row['manifest_sha256'],rnd['artifact'],store,purpose,
+    with execution_limit(limit):
+      result=delivery.run(Path(row['path']).parent/'peer-bundle',row['manifest_sha256'],rnd['artifact'],store,purpose,
         lambda p,d: delivery.invoke_existing(runner,provider,model,p,Path(job['snapshot']['snapshot_dir']),d,
                                              max(1,deadline-time.monotonic()),bounded=True),
         identity=lambda:getattr(runner,'provider',provider),restore_identity=lambda x:delivery.pin_runner(runner,x),

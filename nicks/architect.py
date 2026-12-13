@@ -2,6 +2,7 @@
 
 The interactive host can still supply --file, amend and revise the exact same manifests.
 """
+import contextlib
 import json
 import secrets
 from pathlib import Path
@@ -34,13 +35,19 @@ def generate(db, settings, repo, request, base="HEAD", *, feature_spec=None, **i
     runner = RoleRunner(db, settings, "architect")
     attempts = []
     evidence = dict(attempts=attempts, execution_policy=policy_snapshot(settings), base_sha=sha)
+    # Architect Nick: one provider drawn uniformly among those with an eligible strong model, recorded before any
+    # inference; its models are tried first (the others remain an authorized fallback).
+    from .policy import _rng, candidates, random_source
+    providers = sorted({p for p, _ in candidates(db, settings, "architect")})
+    runner.assigned = _rng.choice(providers) if providers else None
+    evidence["architect_draw"] = dict(provider=runner.assigned, eligible=providers, random_source=random_source(_rng))
     if feature_spec:
         evidence['intake'] = intake.summary(feature_spec)
     (out / "record.json").write_text(json.dumps(evidence, indent=2))
     for n in (1, 2):
         dest = out / f"attempt-{n}"
         res = runner.run(prompt, tree, dest, settings.dev_critic_timeout)
-        attempts.append(dict(model=res.model, ok=res.ok, error=res.error, dir=str(dest)))
+        attempts.append(dict(model=res.model, provider=runner.provider, ok=res.ok, error=res.error, dir=str(dest)))
         (out / "record.json").write_text(json.dumps(evidence, indent=2))
         if not res.ok:
             raise dev.PlanError("Architect Nick unavailable: " + str(res.error) + "; evidence: " + str(out))
@@ -135,25 +142,47 @@ def deliver(db, settings, repo, request, max_seconds=None, experiment_note=None,
 CLAUDE_HOST_TOOLS = 'Bash,Read,Write,Edit,Glob,Grep'
 
 
-def host_choice(db, settings):
-    """(host, model): the subscription CLI that hosts delivery and its strong Architect model.
+# CLIs that can host delivery (Architect Nick in `nicks dev deliver`).
+HOST_KINDS = ('codex', 'claude', 'antigravity')
 
-    `host` / NICKS_HOST only orders the authorized choices; it never authorizes a provider. A Claude Code
-    user with a Codex-only profile therefore still gets a Codex host and needs no Claude inference, and a
-    Claude-only profile gets a Claude host from either CLI.
-    """
-    from .policy import candidates
+
+def host_options(db, settings):
+    """{host: [eligible strong Architect models]} over the host-capable, authorized providers."""
+    from .policy import candidates, openai_models, provider_matches
     pool = candidates(db, settings, 'architect')
-    from .policy import openai_models
     strong = {'codex': ('openai', openai_models(settings)),
-              'claude': ('anthropic', settings.neutral_anthropic_models)}
-    for host in (('claude', 'codex') if settings.host == 'claude' else ('codex', 'claude')):
+              'claude': ('anthropic', settings.neutral_anthropic_models),
+              'antigravity': ('google', settings.neutral_google_models)}
+    out = {}
+    for host in HOST_KINDS:
         provider, models = strong[host]
-        from .policy import matches
-        eligible = [m for p, m in pool if p == provider and any(matches(e, m) for e in models)]
+        eligible = [m for p, m in pool if p == provider and any(provider_matches(provider, e, m) for e in models)]
         if eligible:
-            return host, eligible[0]
-    raise dev.PlanError('no eligible strong Codex or Claude Architect for native skill delivery')
+            out[host] = eligible
+    return out
+
+
+def host_choice(db, settings, rng=None):
+    """(host, model, draw): the subscription CLI that hosts delivery and its strong Architect model.
+
+    With ``host`` auto the host is drawn uniformly among the host-capable providers that have an eligible strong
+    model (the draw is recorded in launch.json before any inference and never repeated for that delivery). An
+    explicit `host` / NICKS_HOST is a preference: it is used when eligible, otherwise the draw applies. It never
+    authorizes a provider.
+    """
+    from .policy import _rng, random_source
+    rng = rng or _rng
+    options = host_options(db, settings)
+    if not options:
+        raise dev.PlanError('no eligible strong Architect on a host-capable subscription CLI ('
+                            + ', '.join(HOST_KINDS) + ') for native skill delivery')
+    if settings.host in options:
+        host, how = settings.host, 'explicit host preference'
+    else:
+        host = rng.choice(sorted(options))
+        how = 'uniform draw' + (f' (preferred host {settings.host} is not eligible)' if settings.host != 'auto' else '')
+    return host, options[host][0], {'host': host, 'how': how, 'eligible': sorted(options),
+                                    'random_source': random_source(rng)}
 
 
 def _installed_skill(host):
@@ -161,6 +190,10 @@ def _installed_skill(host):
     import os
     if host == 'codex':
         return Path.home() / '.agents/skills/nicks', Path('.agents/skills/nicks')
+    if host == 'antigravity':
+        base = os.environ.get('ANTIGRAVITY_SKILLS_DIR')
+        return ((Path(base) if base else Path.home() / '.gemini/config/skills') / 'nicks',
+                Path('.gemini/config/skills/nicks'))
     base = os.environ.get('CLAUDE_SKILLS_DIR')
     return (Path(base) if base else Path.home() / '.claude/skills') / 'nicks', Path('.claude/skills/nicks')
 
@@ -185,18 +218,20 @@ def _secret_strings(raw: bytes) -> list[str]:
 def _logins(settings, host, home):
     """Subscription logins copied into the host's private home for its authenticated CLI children.
 
-    The host's own login is required. The other provider's login is copied only when the policy authorizes it
-    and it is a valid subscription login, so a both-provider delivery keeps its Luna/Haiku workers and judges.
+    The host's own login is required. Another provider's login is copied only when the policy authorizes it and it
+    is a valid subscription login, so a multi-provider delivery keeps its potato-tier workers and judges.
     Returns (logins, env, read-only mounts); files are written only when the launch is dispatched.
     """
     import os
     from .evil import EvilUnavailable, check_subscription_auth, codex_bin, codex_home, login_secrets
     from .neutral import NeutralUnavailable, check_claude_subscription, claude_bin, claude_credentials
     from .policy import allows
+    from . import antigravity as agy
     logins, env, ro = [], {}, []
-    for provider in (host, 'claude' if host == 'codex' else 'codex'):
-        check = check_subscription_auth if provider == 'codex' else check_claude_subscription
-        binary = codex_bin() if provider == 'codex' else claude_bin()
+    for provider in (host,) + tuple(p for p in HOST_KINDS if p != host):
+        check = {'codex': check_subscription_auth, 'claude': check_claude_subscription,
+                 'antigravity': agy.check_agy_subscription}[provider]
+        binary = {'codex': codex_bin, 'claude': claude_bin, 'antigravity': agy.agy_bin}[provider]()
         if provider == host:
             check()
         else:
@@ -207,7 +242,8 @@ def _logins(settings, host, home):
             except (EvilUnavailable, NeutralUnavailable):
                 continue
         binary = os.path.realpath(binary)
-        label = ('Codex' if provider == 'codex' else 'Claude Code') + (' host' if provider == host else '')
+        label = {'codex': 'Codex', 'claude': 'Claude Code', 'antigravity': 'Antigravity'}[provider] + (
+            ' host' if provider == host else '')
         if provider == 'codex':
             private = home / '.nicks-codex'
             private.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -219,6 +255,18 @@ def _logins(settings, host, home):
                                secrets=login_secrets(original), extra=extra, rollouts=private))
             env.update(CODEX_HOME=str(Path.home() / '.nicks-codex'), NICKS_CODEX_BIN=binary)
             ro.append(Path(binary).parent.parent)
+        elif provider == 'antigravity':
+            # Login copy plus the private settings, agent and MCP configuration (host or tool-less children).
+            original = agy.agy_credentials().read_bytes()
+            agy._validate_login(original)
+            logins.append(dict(label=label, real=agy.agy_credentials(), jailed=home / '.gemini/antigravity-cli'
+                               / agy.agy_credentials().name, original=original, secrets=_secret_strings(original),
+                               extra=[], rollouts=None, prepare=lambda h=home, o=original, is_host=provider == host:
+                               agy.prepare_home(h, o, host=is_host),
+                               # write-back like Antigravity workers: only a valid subscription login, serialized
+                               validate=agy._validate_login, lock=agy._credential_lock))
+            env.update(NICKS_AGY_BIN=binary)
+            ro.append(Path(binary))
         else:
             (home / '.claude').mkdir(parents=True, mode=0o700, exist_ok=True)
             real = claude_credentials()
@@ -231,6 +279,12 @@ def _logins(settings, host, home):
 
 
 def _host_command(host, binary, model, work, out):
+    if host == 'antigravity':
+        # The prompt goes in as one stream-json user message on stdin (see host_stdin). The `nicks-host` agent's
+        # tools list (shell and file tools only) is enforced by agy; the bubblewrap jail is the write boundary.
+        from .antigravity import HOST_AGENT
+        return [binary, '--agent', HOST_AGENT, '--input-format', 'stream-json', '--output-format', 'stream-json',
+                '--model', model, '-p', '']
     if host == 'codex':
         return [binary, '-a', 'never', 'exec', '--json', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
                 '--sandbox', 'workspace-write', '--add-dir', str(out),
@@ -245,6 +299,41 @@ def _host_command(host, binary, model, work, out):
             '--permission-mode', 'bypassPermissions', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
             '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence',
             '--output-format', 'stream-json', '--verbose']
+
+
+HOST_NAMES = {'codex': 'Codex', 'claude': 'Claude Code', 'antigravity': 'Antigravity'}
+
+
+def agy_host_usage(events: Path, home: Path, model: str, transcript_copy: Path, prompt: str) -> dict:
+    """Antigravity host evidence, read before the private home is removed: actual models (agy's transcript), the
+    cumulative usage, errors, and policy violations: any tool outside the host agent's shell/file grants, no init
+    event, a missing transcript, a prompt agy did not record verbatim, or an answering model other than ``model``."""
+    import shutil
+    from . import antigravity as agy
+    parsed = agy.parse_stream(events)
+    results = parsed['results']
+    conversation = parsed['init'].get('conversation_id') or next((r.get('conversation_id') for r in results), None)
+    steps = agy.transcript_steps(home, conversation)
+    if conversation and steps is not None:
+        src = (home / '.gemini/antigravity-cli/brain' / conversation / '.system_generated/logs/transcript_full.jsonl')
+        shutil.copyfile(src, transcript_copy)
+    leaked, _ = agy.tool_problems(parsed['tools'], host=True)
+    models = agy.transcript_models(steps)
+    violations = [f'Antigravity host used a tool outside its allowlist: {t}' for t in sorted(set(leaked))]
+    violations += [f'Antigravity host: {x}' for x in agy.unmatched_tool_steps(steps, parsed['tools'], host=True)]
+    if not parsed['init']:
+        violations.append('Antigravity host emitted no init event')
+    if steps is None:
+        violations.append("Antigravity host's transcript is missing, so prompt delivery and model are unproven")
+    elif (problem := agy.delivery_problem(prompt, steps)):
+        violations.append(f'Antigravity host prompt delivery: {problem}')
+    if not models:
+        violations.append("Antigravity's transcript reports no model for the host")
+    elif models != [model]:
+        violations.append(f'Antigravity host answered with {",".join(models)}, not the requested {model}')
+    final = results[-1] if results else {}
+    return {'models': models, 'is_error': not results or final.get('status') != 'SUCCESS',
+            'policy_violations': violations, 'usage': agy.usage_of(results), 'conversation': conversation}
 
 
 def claude_host_usage(events: Path) -> dict:
@@ -310,14 +399,14 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
     resolve(settings)   # pin auto authorization once: the host, its logins and its journal share one policy
     root = dev._repo_root(repo)
     engine = Path(__file__).resolve().parent.parent
-    host, model = host_choice(db, settings)
+    host, model, host_draw = host_choice(db, settings)
     skill, skill_alias = _installed_skill(host)
     if not (skill / 'SKILL.md').is_file() or not (skill / 'WORKFLOW.md').is_file():
-        raise dev.PlanError(f'install the {"Codex" if host == "codex" else "Claude Code"} nicks skill with '
-                            'install.sh before deliver')
+        raise dev.PlanError(f'install the {HOST_NAMES[host]} nicks skill with install.sh before deliver')
     home, journal = out / 'home', out / 'engine'
     work = out / 'workspace'
-    require('openai' if host == 'codex' else 'anthropic', model)   # billing gate before any private state
+    from .policy import PROVIDER_OF
+    require(PROVIDER_OF[host], model)   # billing gate before any private state
     logins, login_env, login_ro = _logins(settings, host, home)
     journal.mkdir(exist_ok=True)
     work.mkdir(exist_ok=True)
@@ -330,9 +419,15 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
         installed.symlink_to(skill.resolve(), target_is_directory=True)
     (journal / 'config.json').write_text(json.dumps(asdict(settings), indent=2))
     (out / 'request.md').write_text(request)
-    binary = os.path.realpath(codex_bin() if host == 'codex' else claude_bin())
+    from .antigravity import agy_bin
+    binary = os.path.realpath({'codex': codex_bin, 'claude': claude_bin, 'antigravity': agy_bin}[host]())
     cli = engine / 'bin/nicks'
     env = base_env()
+    if host == 'antigravity':
+        from . import antigravity as agy
+        # Whatever NICKS_WORKER_ENV forwards: nothing that selects Gemini API-key, ADC or Cloud-project billing, or
+        # points agy at another configuration, reaches the host (the same rule as jailed Antigravity workers).
+        env = {k: v for k, v in env.items() if not k.upper().startswith(agy.ENV_NEVER)}
     env.update(login_env)
     env.update(NICKS_HOME=str(journal), NICKS_HOST=host, NICKS_DELIVERY_HOST='1', PWD=str(work),
                XDG_RUNTIME_DIR='/tmp/nicks-host-runtime', PYTHONDONTWRITEBYTECODE='1')
@@ -346,10 +441,15 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
         # default Bash timeout is 2 minutes. No self-update inside the jail.
         env.update(BASH_DEFAULT_TIMEOUT_MS='600000', BASH_MAX_TIMEOUT_MS='600000', DISABLE_AUTOUPDATER='1')
     deadline = time.time() + seconds
-    host_rules = ('' if host == 'codex' else
-                  'You run headless in Claude Code with no user to answer questions. Run every command in the '
-                  'foreground (never in the background) with a Bash timeout of 600000 ms. Council commands '
-                  'are bounded to fit that limit; when dev execute pauses on its time budget, call it again. ')
+    host_rules = {'codex': '',
+                  'claude': 'You run headless in Claude Code with no user to answer questions. Run every command in the '
+                            'foreground (never in the background) with a Bash timeout of 600000 ms. Council commands '
+                            'are bounded to fit that limit; when dev execute pauses on its time budget, call it again. ',
+                  'antigravity': 'You run headless in Google Antigravity with no user to answer questions. Your tools '
+                                 'are the shell and files only. Run every Council command and wait for it to finish '
+                                 'before the next one (Council commands take up to about ten minutes; when one is '
+                                 'still running, wait for it with your command status tool). When dev execute '
+                                 'pauses on its time budget, call it again. '}[host]
     # Name the skill by its path INSIDE the jail: the private home's alias. CLAUDE_SKILLS_DIR may point
     # outside $HOME, where nothing is mounted (found live).
     prompt = (f'Use the installed nicks skill at {Path.home() / skill_alias / "SKILL.md"} to deliver the request below. '
@@ -386,6 +486,13 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
     prompt, context_root = prepare(prompt, out)
     (out / 'prompt.txt').write_text(prompt)
     cmd = _host_command(host, binary, model, work, out)
+    stdin = prompt
+    if host == 'antigravity':
+        from .antigravity import MESSAGE_BYTES
+        if len(prompt.encode('utf-8')) > MESSAGE_BYTES:
+            raise dev.PlanError(f'host prompt exceeds the {MESSAGE_BYTES}-byte Antigravity message limit')
+        stdin = json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n'
+
     # Same private-/tmp launch used by every hardened worker. The host remains
     # an operator (it must invoke authenticated CLI children); worker credential
     # denial and offline project verification are unchanged.
@@ -399,7 +506,7 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
         raise dev.PlanError(error)
     launch = {'command': cmd, 'host': host, 'model': model, 'started_at': time.time(), 'deadline': deadline,
               'repository': str(root), 'baseline': dev._resolve(root, 'HEAD'), 'skill': str(skill),
-              'engine_state': str(journal), 'operator_interventions': 0,
+              'engine_state': str(journal), 'operator_interventions': 0, 'host_draw': host_draw,
               'logins': [x['label'] for x in logins]}
     # Preflight failures may be retried before any inference. Once dispatch is
     # reserved, even an uncertain interruption must not launch another host.
@@ -418,20 +525,28 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
         for login in logins:
             for src, dst in login['extra']:
                 shutil.copyfile(src, dst)
-            login['jailed'].write_bytes(login['original'])
+            if login.get('prepare'):
+                login['prepare']()
+            else:
+                login['jailed'].write_bytes(login['original'])
             login['jailed'].chmod(0o600)
         from . import telemetry
         from .nq_live import Watcher                   # the Nickquisition in this terminal as soon as it rules
         watcher = Watcher(journal / 'nicks.db', out / 'nickquisition-terminal.json').start()
         with telemetry.labels(db=db, job_kind='delivery', phase='delivery', role='architect'), \
-                telemetry.invocation(host, 'openai' if host == 'codex' else 'anthropic', model, out) as inv:
-            rc, timed_out, interrupted, _ = run_supervised(cmd, work, env, prompt, out / 'events.jsonl',
+                telemetry.invocation(host, PROVIDER_OF[host], model, out) as inv:
+            rc, timed_out, interrupted, _ = run_supervised(cmd, work, env, stdin, out / 'events.jsonl',
                     out / 'stderr.log', max(0, deadline-time.time()), None, processes, process_lock)
             launch.update(exit_code=rc, timed_out=timed_out, interrupted=interrupted,
                           seconds=time.time()-launch['started_at'])
             if host == 'codex':
                 launch['actual_model'] = rollout_model(rollouts())
                 host_failed = rc != 0 or bool(parse_codex_events(out / 'events.jsonl')['errors'])
+            elif host == 'antigravity':
+                usage = agy_host_usage(out / 'events.jsonl', home, model, out / 'agy-transcript.jsonl', prompt)
+                launch.update(actual_model=','.join(usage['models']) or None, host_error=usage['is_error'],
+                              host_policy_violations=usage['policy_violations'])
+                host_failed = rc != 0 or usage['is_error'] or bool(usage['policy_violations'])
             else:
                 usage = claude_host_usage(out / 'events.jsonl')
                 launch.update(actual_model=','.join(usage['models']) or None, host_error=usage['is_error'],
@@ -464,12 +579,29 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
                     secret_values += _secret_strings(login['jailed'].read_bytes())
             try:
                 for login in logins:
-                    notes += write_back_credentials(login['original'], login['jailed'], login['real'], login['label'])
+                    if not login['jailed'].exists() or login['jailed'].read_bytes() == login['original']:
+                        continue                  # unchanged: nothing to write, no lock taken
+                    if 'validate' in login:
+                        try:
+                            login['validate'](login['jailed'].read_bytes())
+                        except Exception as exc:
+                            notes.append(f"{login['label']} rewrote its login inside the jail into an unusable form "
+                                         f"({exc}); the real login was kept")
+                            continue
+                    try:
+                        with (login['lock']() if 'lock' in login else contextlib.nullcontext()):
+                            notes += write_back_credentials(login['original'], login['jailed'], login['real'],
+                                                            login['label'])
+                    except OSError as exc:      # e.g. a read-only login directory: the result is still recorded
+                        notes.append(f"{login['label']} refreshed its login inside the jail, but the real login could "
+                                     f"not be updated ({exc.strerror or exc}); it was kept unchanged")
             finally:
                 shutil.rmtree(home, ignore_errors=True)
                 scrub_login_secrets([p for p in out.glob('*') if p.is_file()], secret_values)
     if host == 'codex':
         usage = parse_codex_events(out / 'events.jsonl')
+    elif host == 'antigravity':
+        notes += usage['policy_violations']
     else:
         if usage['extra_usage']:
             notes.append("billed to the subscription's EXTRA USAGE credits (Claude Code reported isUsingOverage=true)")
@@ -495,6 +627,7 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
                                                (plan['review_job'], verdict['round']))
                     result['complete_workflow'] = (launch['exit_code'] == 0 and not launch['timed_out'] and not launch['interrupted']
                         and not launch.get('host_error') and not launch.get('billing_violations')
+                        and not launch.get('host_policy_violations')
                         and plan['status'] in ('complete', 'rejected', 'blocked')
                         and reviewed['snapshot']['head_commit'] == plan['head']
                         and integration.get('passed') and integration.get('head') == plan['head']

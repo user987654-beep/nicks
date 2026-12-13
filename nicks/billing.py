@@ -197,6 +197,50 @@ def assess_openai(usage: dict) -> tuple[bool, list[str], dict]:
     return True, reasons, facts
 
 
+# --------------------------------------------------------------------------- Google / Antigravity
+
+def _google_reading() -> tuple[dict, str]:
+    """`agy usage --json`: the subscription's own quota report (no inference, no API key)."""
+    fx = _fixture("google")
+    if fx is not None:
+        return fx.get("usage") or {}, "fixture"
+    import subprocess
+    from .antigravity import agy_bin, private_home
+    try:
+        with private_home() as env:
+            p = subprocess.run([agy_bin(), "usage", "--json"], capture_output=True, text=True, timeout=30, env=env,
+                               stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as exc:      # optional report: never let it abort provider selection
+        raise OSError("agy usage timed out") from exc
+    if p.returncode != 0:
+        raise OSError(f"agy usage exited {p.returncode}")
+    data = json.loads(p.stdout)
+    command = data.get("command") if isinstance(data, dict) else None
+    usage = command.get("data") if isinstance(command, dict) else None
+    return (usage if isinstance(usage, dict) else {}), "live"     # any other shape: no report, still eligible
+
+
+def assess_google(usage: dict) -> tuple[bool, list[str], dict]:
+    """Authorization + a usage report. Antigravity's personal subscription has quota windows, not a pay-as-you-go
+    plan; paid AI credits are never enabled for Council runs (jailed settings pin useG1Credits=false)."""
+    usage = usage if isinstance(usage, dict) else {}
+    facts = {}
+    groups = usage.get("groups")
+    for group in groups if isinstance(groups, list) else []:
+        buckets = group.get("buckets") if isinstance(group, dict) else None
+        for b in buckets if isinstance(buckets, list) else []:
+            if isinstance(b, dict) and isinstance(b.get("id"), str) and b["id"]:
+                facts[f"{b['id']}_remaining"] = b.get("remaining_fraction")
+                facts[f"{b['id']}_reset"] = b.get("reset_time")
+    reasons = ["subscription login (Google Antigravity OAuth)",
+               "AI credits never used: jailed runs pin useG1Credits=false (quota exhaustion fails over instead)"]
+    if not facts:
+        reasons.append("account usage report unavailable: quota consumption cannot be reported")
+    elif any(isinstance(v, (int, float)) and v <= 0 for k, v in facts.items() if k.endswith("_remaining")):
+        reasons.append("a quota window is exhausted: runs are refused by the provider and fail over")
+    return True, reasons, facts
+
+
 # --------------------------------------------------------------------------- gate
 
 def _subscription_login(provider: str) -> str:
@@ -206,12 +250,15 @@ def _subscription_login(provider: str) -> str:
     if provider == "anthropic":
         from .neutral import check_claude_subscription
         return check_claude_subscription()
+    if provider == "google":
+        from .antigravity import check_agy_subscription
+        return check_agy_subscription()
     from .evil import check_subscription_auth
     return check_subscription_auth()
 
 
 def check(provider: str, refresh: bool = False) -> Eligibility:
-    """Fresh (TTL-cached) eligibility for 'anthropic' or 'openai'. Never raises. BLOCKED only when the run would not
+    """Fresh (TTL-cached) eligibility for 'anthropic', 'openai' or 'google'. Never raises. BLOCKED only when the run would not
     use a subscription login (or the account is on usage-based API billing); an unreadable usage report is not a
     block once the login is verified."""
     key = f"{provider}|{os.environ.get('NICKS_BILLING_FIXTURE') or 'live'}"   # a fixture answer never serves a live check
@@ -219,7 +266,7 @@ def check(provider: str, refresh: bool = False) -> Eligibility:
         cached = _cache.get(key)
         if cached and not refresh and time.time() - cached.checked_at < TTL:
             return cached
-    if provider not in ("anthropic", "openai"):
+    if provider not in ("anthropic", "openai", "google"):
         ok, reasons, facts, source = False, [f"unknown provider {provider!r}"], {}, "-"
     else:
         try:
@@ -233,6 +280,9 @@ def check(provider: str, refresh: bool = False) -> Eligibility:
                 if provider == "anthropic":
                     profile, usage, source = _anthropic_reading()
                     ok, reasons, facts = assess_anthropic(profile, usage)
+                elif provider == "google":
+                    usage, source = _google_reading()
+                    ok, reasons, facts = assess_google(usage)
                 else:
                     usage, source = _openai_reading()
                     ok, reasons, facts = assess_openai(usage)
@@ -265,6 +315,12 @@ def model_allowed(provider: str, model: str | None) -> tuple[bool, str]:
     if model and _model_credit_billed(model):
         return False, (f"{model} is not included in the subscription (billed to extra-usage credits); credit-only models "
                        "are permanently excluded")
+    if provider == "google" and model:
+        from .antigravity import is_gemini
+        if not is_gemini(model):
+            # Antigravity also serves Claude (and orchestrator pairs); a Google route must be a Google model, or a
+            # "Google" judge would duplicate the Claude provider.
+            return False, f"{model} is not a Gemini model; only Gemini models are selected through Antigravity"
     return True, ""
 
 

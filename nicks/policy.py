@@ -4,67 +4,112 @@ import re
 from dataclasses import asdict
 from copy import deepcopy
 
-PROFILES = {"auto", "claude-only", "codex-only", "both"}
+# Subscription providers: CLI kind (policy, Council routes) <-> provider id (billing, judicial records).
+KINDS = ("codex", "claude", "antigravity")
+LEGACY_KINDS = ("codex", "claude")       # everything a policy saved before Antigravity existed could authorize
+PROVIDER_OF = {"codex": "openai", "claude": "anthropic", "antigravity": "google"}
+KIND_OF = {v: k for k, v in PROVIDER_OF.items()}
+PROVIDER_NAMES = {"openai": "Codex", "anthropic": "Claude", "google": "Antigravity"}
+# Named profiles. "both" keeps its original meaning (Codex + Claude), so saved jobs never gain a provider; an explicit
+# set such as "codex,antigravity" is also accepted (see profile_kinds).
+PROFILES = {"auto", "claude-only", "codex-only", "antigravity-only", "both", "all"}
 DEFAULT_COMPOSITION = ["luna", "haiku", "free", "free", "free"]   # `nicks review` (and explicit configurations)
 DEFAULT_DEV_WORKERS = ["luna", "free"]   # stored default; in development it means the subscription defaults below
-DEV_ROLES = ("luna", "haiku")            # the default development workflow: subscription workers only, never free
+# Potato-tier subscription Shortys, one per provider: the default development workflow uses only these, never free.
+DEV_ROLES = ("luna", "haiku", "hydrogen")
+POTATO_ROLES = DEV_ROLES                 # also the anchors of the default `nicks review` composition
 DEV_REVIEWERS = 3
 _rng = random.SystemRandom()             # OS randomness; tests patch this
 
 
 class NoDevSubscription(ValueError):
-    """Neither the Codex (Luna) nor the Claude (Haiku) subscription worker is available."""
+    """No potato-tier subscription worker (Codex Luna, Claude Haiku, Antigravity Hydrogen) is available."""
 FIELDS = ("host", "subscription_profile", "authorized_subscriptions", "restricted", "role_models", "hybrid_council", "council_subscription",
           "council_composition", "dev_workers", "dev_plan_critic_models", "dev_plan_critic_specs",
-          "neutral_openai_models", "neutral_anthropic_models", "evil_model",
-          "high_usage_models", "allow_high_usage_models")
+          "neutral_openai_models", "neutral_anthropic_models", "neutral_google_models", "google_strong_effort",
+          "evil_model", "high_usage_models", "allow_high_usage_models")
+
+
+def kind_of(provider):
+    """codex|claude|antigravity for either spelling (CLI kind or provider id); None if unknown."""
+    return provider if provider in KINDS else KIND_OF.get(provider)
+
+
+def profile_kinds(profile):
+    """The provider kinds a subscription profile can authorize, or None if the profile is invalid."""
+    if not isinstance(profile, str):
+        return None
+    named = {"auto": KINDS, "all": KINDS, "both": LEGACY_KINDS, "claude-only": ("claude",), "codex-only": ("codex",),
+             "antigravity-only": ("antigravity",)}
+    if profile in named:
+        return tuple(named[profile])
+    parts = [x.strip() for x in profile.split(",")]
+    if len(parts) < 2 or len(set(parts)) != len(parts) or any(x not in KINDS for x in parts):
+        return None
+    return tuple(k for k in KINDS if k in parts)
+
+
+def canonical_profile(profile):
+    """Normalize a profile value (explicit sets in provider order: "antigravity,codex" -> "codex,antigravity")."""
+    kinds = profile_kinds(profile)
+    if kinds is None:
+        raise ValueError("subscriptions must be auto, all, both (Codex + Claude), claude-only, codex-only, "
+                         "antigravity-only, or a comma-separated set of codex, claude, antigravity")
+    return profile if profile in PROFILES else ",".join(kinds)
 HIGH_USAGE_HINT = "enable with `nicks config set high-usage-models on`"
 
 
 def validate(s):
     if type(s.dev_auto_rework_limit) is not int or s.dev_auto_rework_limit not in (0, 1):
         raise ValueError("dev_auto_rework_limit must be 0 or 1")
-    if s.subscription_profile not in PROFILES:
+    if profile_kinds(s.subscription_profile) is None:
         raise ValueError("unknown subscription_profile: " + str(s.subscription_profile))
-    if s.host not in ("auto", "codex", "claude"):
-        raise ValueError("host must be auto, codex or claude")
+    if s.host not in ("auto",) + KINDS:
+        raise ValueError("host must be auto, codex, claude or antigravity")
     if type(s.restricted) is not bool or type(s.hybrid_council) is not bool:
         raise ValueError("restricted and hybrid_council must be booleans")
     authorized = s.authorized_subscriptions
     if authorized is not None:
-        if not isinstance(authorized, list) or any(p not in ("codex", "claude") for p in authorized):
-            raise ValueError("authorized_subscriptions must list codex and/or claude")
+        if not isinstance(authorized, list) or any(p not in KINDS for p in authorized):
+            raise ValueError("authorized_subscriptions must list codex, claude and/or antigravity")
         if any(not _profile_allows(s, p) for p in authorized):
             raise ValueError("authorized_subscriptions exceeds subscription profile")
     if not isinstance(s.role_models, dict):
         raise ValueError("role_models must map roles to provider/model lists")
     for role, specs in s.role_models.items():
         if not isinstance(specs, list) or any(not isinstance(x, dict) or
-                x.get("provider") not in ("codex", "claude", "openai", "anthropic") or
+                kind_of(x.get("provider")) is None or
                 not isinstance(x.get("model"), str) or not x["model"] for x in specs):
             raise ValueError("invalid provider/model list for role " + str(role))
     if not isinstance(s.council_subscription, dict):
         raise ValueError("council_subscription must be a role mapping")
     for role, spec in s.council_subscription.items():
-        if not isinstance(spec, dict) or spec.get("provider") not in ("codex", "claude") or not isinstance(spec.get("model"), str):
+        if not isinstance(spec, dict) or spec.get("provider") not in KINDS or not isinstance(spec.get("model"), str):
             raise ValueError("invalid subscription worker " + str(role))
     if not isinstance(s.allow_high_usage_models, bool):
         raise ValueError("allow_high_usage_models must be true or false")
-    for name in ("council_composition", "dev_workers", "dev_plan_critic_models", "neutral_openai_models", "neutral_anthropic_models", "review_context_exclude", "high_usage_models"):
+    if s.google_strong_effort not in ("low", "medium", "high", "xhigh"):
+        raise ValueError("google_strong_effort must be low, medium, high or xhigh")
+    for name in ("council_composition", "dev_workers", "dev_plan_critic_models", "neutral_openai_models", "neutral_anthropic_models", "neutral_google_models", "review_context_exclude", "high_usage_models"):
         val = getattr(s, name)
         if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
             raise ValueError(name + " must be a string list")
 
 
 def _profile_allows(s, provider):
-    return s.subscription_profile in ("auto", "both") or s.subscription_profile == provider + "-only"
+    return provider in (profile_kinds(s.subscription_profile) or ())
 
 
 def allows(s, provider):
     validate(s)
-    provider = {"openai": "codex", "anthropic": "claude"}.get(provider, provider)
-    return (provider in ("codex", "claude") and _profile_allows(s, provider) and
+    provider = kind_of(provider)
+    return (provider is not None and _profile_allows(s, provider) and
             (s.authorized_subscriptions is None or provider in s.authorized_subscriptions))
+
+
+def authorized_kinds(s):
+    """Authorized provider kinds, in KINDS order (after resolve())."""
+    return [k for k in KINDS if allows(s, k)]
 
 
 def resolve(s):
@@ -75,7 +120,7 @@ def resolve(s):
             from .subscription import detect_authorized_subscriptions
             s.authorized_subscriptions = detect_authorized_subscriptions(s)
         else:
-            s.authorized_subscriptions = [p for p in ("codex", "claude") if _profile_allows(s, p)]
+            s.authorized_subscriptions = [p for p in KINDS if _profile_allows(s, p)]
     validate(s)
     return s
 
@@ -90,6 +135,10 @@ def in_family(model, family) -> bool:
     tier) and codex-auto-review are not. The family is the id's last segment, ignoring trailing date parts."""
     if not isinstance(model, str):
         return False
+    if model.startswith("gemini-"):        # gemini-<version>-<family>-<effort>: the family is the middle part
+        from .antigravity import parse_model
+        parsed = parse_model(model)
+        return bool(parsed) and parsed["family"] == family
     parts = model.split("-")
     while len(parts) > 1 and parts[-1].isdigit():
         parts.pop()
@@ -141,14 +190,20 @@ def restore(s, policy):
             setattr(s, k, deepcopy(policy[k]))
     # Legacy snapshots predate auto pinning: fail closed to the original explicit
     # profile, resolving legacy auto once rather than inheriting current defaults.
-    if policy and "authorized_subscriptions" not in policy:
+    legacy_ceiling = bool(policy) and "authorized_subscriptions" not in policy
+    if legacy_ceiling:
         s.authorized_subscriptions = None
     # Policies saved before high-usage gating keep their exact saved model order (Astra included, nothing
     # prepended), so unfinished jobs and pinned judges resume with the models they started with.
     if policy and "allow_high_usage_models" not in policy:
         s.allow_high_usage_models, s.high_usage_models = True, []
     validate(s)
-    return resolve(s)
+    resolve(s)
+    if legacy_ceiling or not policy:
+        # Saved before Antigravity existed (a pinned-less snapshot, or a job/plan from before snapshots: new ones
+        # always carry one), so it could only ever have authorized Codex and Claude.
+        s.authorized_subscriptions = [k for k in s.authorized_subscriptions if k in LEGACY_KINDS]
+    return s
 
 
 def composition(s, kinds):
@@ -159,7 +214,7 @@ def composition(s, kinds):
     if s.restricted and not s.council_subscription:
         raise ValueError("restricted Council needs an authorized subscription worker configuration")
     if list(kinds) == DEFAULT_COMPOSITION:
-        anchors = [k for k in ("luna", "haiku") if k in eligible]
+        anchors = [k for k in POTATO_ROLES if k in eligible]
         if s.restricted:
             if len(anchors) == 1:
                 return anchors * 5
@@ -182,26 +237,110 @@ def default_dev_review(s):
 def _dev_roles(available, what):
     roles = [r for r in DEV_ROLES if r in set(available)]
     if not roles:
-        raise NoDevSubscription(f"the default development workflow needs the Codex (Luna) or Claude (Haiku) subscription "
-                                f"for {what}, and neither is available; free models are never substituted")
+        raise NoDevSubscription(f"the default development workflow needs a potato-tier subscription worker (Codex Luna, "
+                                f"Claude Haiku or Antigravity Hydrogen) for {what}, and none is available; free models "
+                                "are never substituted")
     return roles
 
 
 def dev_implementer(available, rng=None):
-    """One implementer for a story: Luna or Haiku at random when both are available, else the available one."""
+    """One implementer for a story, drawn uniformly among the available potato-tier Shortys (Luna, Haiku, Hydrogen)."""
     return (rng or _rng).choice(_dev_roles(available, "implementation"))
 
 
 def dev_review_composition(available, rng=None):
-    """Three blind reviewers: 2 Luna + 1 Haiku or 1 Luna + 2 Haiku at random when both are available, else three
-    of the available one; the slot order is shuffled. Drawn independently of the implementer."""
+    """Three blind reviewers drawn independently of the implementer, in shuffled slot order: one of each when three
+    potato-tier Shortys are available; with two, 2+1 of them with the majority drawn at random; else three of one."""
     rng = rng or _rng
     roles = _dev_roles(available, "the blind reviews")
     if len(roles) == 1:
         return roles * DEV_REVIEWERS
-    kinds = list(rng.choice([["luna", "luna", "haiku"], ["luna", "haiku", "haiku"]]))
+    if len(roles) >= DEV_REVIEWERS:
+        kinds = list(roles[:DEV_REVIEWERS])
+    else:
+        a, b = roles
+        kinds = list(rng.choice([[a, a, b], [a, b, b]]))
     rng.shuffle(kinds)
     return kinds
+
+
+def draw_assignment(eligible, order, rng=None):
+    """Assign one provider to each role in ``order`` from ``eligible`` ({role: [providers]}), maximizing provider
+    diversity: uniformly among the feasible assignments whose earlier roles are as diverse as possible. With every
+    provider eligible for every role this is the sequential draw "first role from all, next from the remaining,
+    ...", and roles beyond the number of providers draw again from all. A role with no eligible provider gets None.
+    Returns (assignment, notes)."""
+    import itertools
+    rng = rng or _rng
+    pools = [sorted(set(eligible.get(r) or ())) or [None] for r in order]
+    best, best_key = [], None
+    for combo in itertools.product(*pools):
+        key = tuple(len({p for p in combo[:k + 1] if p}) for k in range(len(combo)))
+        if best_key is None or key > best_key:
+            best, best_key = [combo], key
+        elif key == best_key:
+            best.append(combo)
+    chosen = rng.choice(sorted(best, key=lambda c: tuple(x or "" for x in c)))
+    assignment = dict(zip(order, chosen))
+    notes = []
+    providers = {p for ps in eligible.values() for p in ps or ()}
+    used = [p for p in chosen if p]
+    if len(set(used)) < len(used):
+        notes.append(f"reduced provider diversity: {len(providers)} eligible provider(s) for {len(order)} roles")
+    missing = [r for r, p in assignment.items() if p is None]
+    if missing:
+        notes.append("no eligible provider for " + ", ".join(missing))
+    return assignment, notes
+
+
+def architect_provider(s, plan_detail=None):
+    """Provider id of the plan's Architect Nick, when known: the generated plan's recorded Architect, else an explicit
+    host (a delivery host's children run with NICKS_HOST set to it). None for an interactive host with host=auto."""
+    planning = (plan_detail or {}).get("architect") or {}
+    ok = [a for a in planning.get("attempts") or () if a.get("ok") and a.get("provider")]
+    if ok:
+        return ok[-1]["provider"]
+    return PROVIDER_OF.get(getattr(s, "host", "auto"))
+
+
+def planning_assignment(db, s, plan, rng=None):
+    """Evil Nick's provider for one plan's planning stages (design debate, adversarial tests): drawn once, uniformly
+    among the providers that can serve Evil other than the Architect's, and kept in the plan (detail.planning_draw),
+    so resumes and recovery reuse it. Independent of the Nickquisition's draw. Returns the stored record."""
+    fresh = db.dev_plan(plan["id"]) or plan
+    detail = dict(fresh.get("detail") or {})
+    if detail.get("planning_draw"):
+        return detail["planning_draw"]
+    rng = rng or _rng
+    architect = architect_provider(s, detail)
+    eligible = sorted({p for p, _ in candidates(db, s, "evil")})
+    pool = [p for p in eligible if p != architect] or eligible
+    notes = [] if pool != eligible or architect not in eligible else [
+        f"reduced provider diversity: only the Architect's provider ({architect}) can serve Evil Nick"]
+    if architect is None:
+        notes.append("the Architect's provider is unknown (interactive host); Evil drawn among all eligible providers")
+    record = {"architect": architect, "evil": rng.choice(pool) if pool else None, "eligible": eligible,
+              "notes": notes, "random_source": random_source(rng), "at": __import__("time").time()}
+    with db.tx():
+        current = dict((db.dev_plan(plan["id"]) or {}).get("detail") or {})
+        if current.get("planning_draw"):
+            return current["planning_draw"]
+        current["planning_draw"] = record
+        db.set_dev_plan(plan["id"], detail=current)
+    return record
+
+
+def apply_planning_assignment(db, s, plan, runner):
+    if isinstance(runner, RoleRunner):
+        record = planning_assignment(db, s, plan)
+        runner.assigned = record.get("evil")
+        if record.get("architect") and record.get("architect") != runner.assigned:
+            runner.last_resort = record["architect"]
+    return runner
+
+
+def random_source(rng) -> str:
+    return "secrets.SystemRandom (os.urandom)" if isinstance(rng, random.SystemRandom) else repr(type(rng).__name__)
 
 
 def worker_order(s):
@@ -216,29 +355,39 @@ def worker_order(s):
 
 
 def route_allowed(s, route):
-    if route.kind in ("codex", "claude"):
+    if route.kind in KINDS:
         return allows(s, route.kind)
     return not s.restricted
 
-def candidates(db, s, role):
+
+def provider_matches(provider, entry, model) -> bool:
+    """Does a model-list entry (family or exact id) name ``model`` for this provider?"""
+    if provider == "google":
+        from .antigravity import in_family as gemini_family
+        return gemini_family(model, entry)
+    return matches(entry, model)
+
+
+def candidates(db, s, role, statuses=None):
     from .neutral import provider_statuses
-    statuses = provider_statuses(db, s)
+    statuses = statuses if statuses is not None else provider_statuses(db, s)
     specs = s.role_models.get(role)
     if specs is None:
-        specs = [{"provider": {"openai": "codex", "anthropic": "claude"}[p], "model": m}
+        specs = [{"provider": KIND_OF[p], "model": m}
                  for p, st in statuses.items() if st.available for m in st.models]
-        # Prefer Codex for the adversary for compatibility; host never affects this choice.
+        # Prefer Codex for the adversary for compatibility when no assignment orders the providers.
         if role == "evil":
             specs.sort(key=lambda x: x["provider"] != "codex")
         if role == "evil" and s.evil_model:
             specs.sort(key=lambda x: x["model"] != s.evil_model)
     out = []
     for spec in specs:
-        prov = {"codex": "openai", "claude": "anthropic"}.get(spec["provider"], spec["provider"])
-        if not (allows(s, prov) and statuses[prov].available):
+        prov = PROVIDER_OF.get(spec["provider"], spec["provider"])
+        if prov not in statuses or not (allows(s, prov) and statuses[prov].available):
             continue
-        # A family entry ("sol") stands for every available model of that family, in status order.
-        for model in ([m for m in statuses[prov].models if in_family(m, spec["model"])] if is_family(spec["model"])
+        # A family entry ("sol", "neon") stands for every available model of that family, in status order.
+        for model in ([m for m in statuses[prov].models if provider_matches(prov, spec["model"], m)]
+                      if is_family(spec["model"])
                       else [spec["model"]] if spec["model"] in statuses[prov].models else []):
             if not high_usage_block(s, model) and (prov, model) not in out:   # refusals: role_model_notes()
                 out.append((prov, model))
@@ -271,6 +420,9 @@ def excluding(runner, providers):
     fresh = copy(runner)
     fresh.exclude_providers = frozenset(runner.exclude_providers) | frozenset(providers)
     fresh.pinned, fresh.model, fresh.provider = False, None, None
+    if fresh.assigned in fresh.exclude_providers:
+        # Refusal carve-out: the assigned provider refused, so this stage may move (recorded by the caller).
+        fresh.assigned, fresh.strict_assignment = None, False
     if not [x for x in candidates(fresh.db, fresh.s, fresh.role) if x[0] not in fresh.exclude_providers]:
         return None
     return fresh
@@ -295,9 +447,32 @@ class RoleRunner:
         self.model = None
         self.provider = None
         self.exclude_providers = frozenset()   # providers that refused this role's current evidence
+        # Provider drawn for this role (judicial/planning assignment), tried first. With ``strict_assignment`` the
+        # role never moves to another provider on availability failures (quota, auth, unavailable): only that
+        # provider's models are tried and the call fails otherwise (resumable with the same assignment).
+        self.assigned = None
+        self.strict_assignment = False
+        # Provider tried only after every other one (planning Evil: the Architect's provider, so a fallback first
+        # keeps the adversary independent of the Architect).
+        self.last_resort = None
 
     def version(self):
         return "Council subscription role runner (" + self.role + ")"
+
+    def reachable_providers(self):
+        """Provider ids this runner may dispatch to (used to bound request sizes before any dispatch)."""
+        if self.pinned and self.provider:
+            return [self.provider]
+        if self.assigned and self.strict_assignment:
+            return [self.assigned]
+        # Every provider this role could ever fall back to under the policy, available right now or not: a delivery
+        # sized while a provider was briefly unavailable must still fit it when it recovers (tighter is safe).
+        specs = self.s.role_models.get(self.role)
+        possible = ({PROVIDER_OF[k] for k in authorized_kinds(self.s)} if specs is None else
+                    {PROVIDER_OF.get(x["provider"], x["provider"]) for x in specs
+                     if allows(self.s, PROVIDER_OF.get(x["provider"], x["provider"]))})
+        current = {p for p, _ in candidates(self.db, self.s, self.role)}
+        return sorted((current | possible) - set(self.exclude_providers))
 
     def _pinned_reserve(self) -> bool:
         """The pinned model is a family member Codex now hides but still accepts (see ProviderStatus.reserve)."""
@@ -305,6 +480,25 @@ class RoleRunner:
         st = provider_statuses(self.db, self.s).get(self.provider)
         return bool(st and st.available and self.model in st.reserve and self.provider not in self.exclude_providers
                     and allows(self.s, self.provider) and not high_usage_block(self.s, self.model))
+
+    def _specs(self):
+        """(provider, model) candidates in the order this call tries them."""
+        specs = [x for x in candidates(self.db, self.s, self.role) if x[0] not in self.exclude_providers]
+        if self.pinned:
+            # The pin is the identity that actually performed this member's earlier stage: it continues on that
+            # model, even where a recorded refusal replacement moved it off its strict assignment.
+            return [x for x in specs if x == (self.provider, self.model)] or (
+                [(self.provider, self.model)] if self._pinned_reserve() else [])
+        if self.assigned or self.last_resort:
+            # stable: keeps each provider's model order
+            specs.sort(key=lambda x: (x[0] != self.assigned, x[0] == self.last_resort))
+            if self.assigned and self.strict_assignment:
+                specs = [x for x in specs if x[0] == self.assigned]
+        if self.model and not (self.last_resort and self.provider == self.last_resort):
+            # Continue on the previous call's model, unless that was a last-resort fallback (planning Evil on the
+            # Architect's provider): a fresh call starts again on the assigned / independent providers.
+            specs.sort(key=lambda x: x != (self.provider, self.model))
+        return specs
 
     def run(self, *args, **kwargs):
         # Every model call below is a leaf runner invocation; attribute it to this role and journal.
@@ -331,12 +525,7 @@ class RoleRunner:
         deadline = time.monotonic() + timeout
         failures = []
         blocked_providers = set()
-        specs = [x for x in candidates(self.db, self.s, self.role) if x[0] not in self.exclude_providers]
-        if self.pinned:
-            specs = [x for x in specs if x == (self.provider, self.model)] or (
-                [(self.provider, self.model)] if self._pinned_reserve() else [])
-        elif self.model:
-            specs.sort(key=lambda x: x != (self.provider, self.model))
+        specs = self._specs()
         res = EvilResult(ok=False, error_class="unavailable", error="no eligible subscription model for " + self.role
                          + "".join("; " + n for n in role_model_notes(self.s, self.role)))
         out_dir = Path(out_dir)
@@ -362,9 +551,11 @@ class RoleRunner:
                                                            **({'context_delivery': True} if self.role == 'architect' else {}))
                 else:
                     if self.writable and not self.text_only_fallback and not self.proposal_scope:
-                        # Claude's in-process file tools cannot be separated from its OAuth login.
+                        # Claude's in-process file tools cannot be separated from its OAuth login; Antigravity
+                        # runs only tool-less.
                         res = EvilResult(ok=False, error_class="isolation",
-                                         error="write-capable Claude sessions lack a kernel credential boundary")
+                                         error=f"write-capable {PROVIDER_NAMES[provider]} sessions lack a kernel "
+                                               "credential boundary")
                         break
                     prior = None
                     if resume_thread or session_store:
@@ -380,21 +571,26 @@ class RoleRunner:
                     if not evidence_only:
                         cprompt = "You have no tools. Use the supplied repository context; submit any reproducible evidence through the existing protocol.\n" + cprompt
                     if resume_thread or session_store:
-                        # Claude is tool-less: retain only this role's transcript in its private store.
+                        # Claude and Antigravity are tool-less: retain only this role's transcript in its private store.
                         store.mkdir(parents=True, exist_ok=True)
                         from .request_context import relay, sizes, INLINE
                         request = prior + '\n' + cprompt
-                        runner = ClaudeRunner(**kw)
-                        if self.role == 'architect' and max(sizes(request).values()) > INLINE:
-                            res = relay(request, attempt, lambda p, d, t: runner.run(model, p, snapshot, d, t), remaining)
+                        if provider == "google":
+                            from .antigravity import AgyRunner
+                            from .subscription import toolless_run
+                            res = toolless_run(AgyRunner(**kw), provider, model, request, snapshot, attempt, remaining)
                         else:
-                            res = runner.run(model, request, snapshot, attempt, remaining)
+                            runner = ClaudeRunner(**kw)
+                            if self.role == 'architect' and max(sizes(request).values()) > INLINE:
+                                res = relay(request, attempt, lambda p, d, t: runner.run(model, p, snapshot, d, t), remaining)
+                            else:
+                                res = runner.run(model, request, snapshot, attempt, remaining)
                         if res.ok:
                             history.write_text(prior + "\n" + cprompt + "\n" + (attempt / "response.txt").read_text())
                             owner.write_text(res.thread_id or resume_thread or "")
                             # Actual CLI session identity is retained; history belongs only to this role.
                     else:
-                        # Claude is tool-less. Supply bounded repository context in the prompt,
+                        # Claude and Antigravity are tool-less. Supply bounded repository context in the prompt,
                         # using only the engine's already sanitized snapshot.
                         from .patchworker import source_context, SCHEMA, apply_proposal
                         context = ("" if evidence_only else source_context(snapshot, budget=self.s.dev_critic_context_bytes,
@@ -403,11 +599,16 @@ class RoleRunner:
                         if self.proposal_scope:
                             request += "\nReturn ONLY a JSON proposal matching " + SCHEMA + "\nAllowed scope: " + json.dumps(self.proposal_scope)
                         from .request_context import relay, sizes, INLINE
-                        runner = ClaudeRunner(**kw)
-                        if self.role == 'architect' and max(sizes(request).values()) > INLINE:
-                            res = relay(request, attempt, lambda p, d, t: runner.run(model, p, snapshot, d, t), remaining)
+                        if provider == "google":
+                            from .antigravity import AgyRunner
+                            from .subscription import toolless_run
+                            res = toolless_run(AgyRunner(**kw), provider, model, request, snapshot, attempt, remaining)
                         else:
-                            res = runner.run(model, request, snapshot, attempt, remaining)
+                            runner = ClaudeRunner(**kw)
+                            if self.role == 'architect' and max(sizes(request).values()) > INLINE:
+                                res = relay(request, attempt, lambda p, d, t: runner.run(model, p, snapshot, d, t), remaining)
+                            else:
+                                res = runner.run(model, request, snapshot, attempt, remaining)
                         if res.ok and self.proposal_scope:
                             try:
                                 apply_proposal(snapshot, (attempt / "response.txt").read_text(), self.proposal_scope)
@@ -416,7 +617,7 @@ class RoleRunner:
                             except ValueError as exc:
                                 res.ok, res.error_class, res.error = False, "proposal", str(exc)
             except (EvilUnavailable, NeutralUnavailable) as exc:
-                res = EvilResult(ok=False, error_class="auth", error=str(exc))
+                res = EvilResult(ok=False, error_class="auth", error=str(exc), dispatch_state="pre-inference-rejected")
             for name in ("response.txt", "last-message.txt", "events.jsonl", "stderr.log", "rollout.jsonl"):
                 if (attempt / name).exists():
                     shutil.copyfile(attempt / name, out_dir / name)
@@ -426,7 +627,8 @@ class RoleRunner:
                 res.ok, res.error_class, res.error = False, "attribution", "actual model missing or differs from the pinned investigating judge"
             self.provider, self.model = provider, res.model or model
             failures.append(dict(provider=provider, requested_model=model, actual_model=res.model,
-                                 ok=res.ok, error_class=res.error_class, error=res.error))
+                                 ok=res.ok, error_class=res.error_class, error=res.error,
+                                 dispatch_state=res.dispatch_state))
             if res.ok or res.error_class not in ("quota", "rate_limit", "auth", "unavailable", "refused"):
                 break
             if res.error_class in ("quota", "rate_limit", "auth", "refused"):
@@ -436,4 +638,10 @@ class RoleRunner:
         (out_dir / "selection.json").write_text(json.dumps(failures, indent=2))
         if not (out_dir / "response.txt").exists():
             (out_dir / "response.txt").write_text("")
+        if not res.ok:
+            # Pre-inference only when NO attempt of the chain reached a model (none at all counts as none reached).
+            res.dispatch_state = ("pre-inference-rejected"
+                                  if all(f["dispatch_state"] == "pre-inference-rejected" for f in failures)
+                                  else (res.dispatch_state if res.dispatch_state != "pre-inference-rejected"
+                                        else "uncertain"))
         return res

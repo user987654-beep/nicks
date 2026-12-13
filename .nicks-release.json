@@ -6,7 +6,7 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "7c2de387da14699f842405a0314dcc66c45b3be69d79a1b5eafa1443de16dab4"
+      "sha256": "6d4f325a8f2774b568017bdc666bff14575bf4af31ad65a308987baba69777cf"
     },
     "bin/nicks": {
       "mode": "100755",
@@ -42,15 +42,15 @@
     },
     "install.sh": {
       "mode": "100755",
-      "sha256": "8ada6d40dd2f54e8164392c6bebf2a534815a4bb7fb9fc9cfa4d4666162bccd7"
+      "sha256": "6f0dd2b2b87fb1bc84d7797aa7a51cda0bbba82bea92c616d2034487535d7665"
     },
     "nicks/WORKFLOW.md": {
       "mode": "100644",
-      "sha256": "b136a23ec46d609d3dc9f238789e4f28d7e66f981989b4e52999aeb3dc09c727"
+      "sha256": "226896337eee0abf25e9705df2ecec70c2419ab0f8ce3a7566db467c176b767f"
     },
     "nicks/__init__.py": {
       "mode": "100644",
-      "sha256": "bfbb4d93db70988b884ecb6b30235da05f6e7294fd618e6505f49f9cbf7c73da"
+      "sha256": "09e52c7a2f67348ae84e94163235b804cc4100a3fb909b86141112555c9adcf2"
     },
     "nicks/__main__.py": {
       "mode": "100644",
@@ -60,9 +60,13 @@
       "mode": "100644",
       "sha256": "233c86adef99bf7d2c48122d1eca50b56ca053167676fdab2fa847eca4b0c277"
     },
+    "nicks/antigravity.py": {
+      "mode": "100644",
+      "sha256": "5c56bf776c543a3ae3464db4845515d34d6d61cdd35d06017b0a41c9107890ec"
+    },
     "nicks/architect.py": {
       "mode": "100644",
-      "sha256": "18673c6a1d812dce66626e9b97c2b2d6071c5671ef532577c8dfa37e3ed3eacd"
+      "sha256": "d2e6f7cb74de146a606d67ad01afaeffa9bb61874906341e3f4b58798d0dfad7"
     },
     "nicks/auto_rework.py": {
       "mode": "100644",
@@ -74,7 +78,7 @@
     },
     "nicks/billing.py": {
       "mode": "100644",
-      "sha256": "cdf4600952e067f55462d17b737143a36f3316d5030244555ea6578f48b4e2c6"
+      "sha256": "9a114fd937dd6b8856e1c3af7f74e34f0fcb3f0a1651cc87d0616ba72643a237"
     },
     "nicks/capacity.py": {
       "mode": "100644",
@@ -82,7 +86,7 @@
     },
     "nicks/cli.py": {
       "mode": "100644",
-      "sha256": "492a72b37e1e51fb60686f9a880ef728e92b8cb11a5233df68e7e5ae1bc71290"
+      "sha256": "5e54621466c63cbd9a7a4db6dc6711b12862bc1125ae5481aa6cd28faef3b640"
     },
     "nicks/competing.py": {
       "mode": "100644",
@@ -90,11 +94,11 @@
     },
     "nicks/completion_recovery.py": {
       "mode": "100644",
-      "sha256": "1a3f3475488a4928c9f6e91bb8506bb007b30c30a2f7ca055f29c90273c3e6e2"
+      "sha256": "8fa34f779b6768fb4c1ccd12f5a67c4fae7d59c5f0bf63ede0ab7ed6e03e1ddf"
     },
     "nicks/config.py": {
       "mode": "100644",
-      "sha256": "53eaee22d177732b6cdbf1e4f56270d98bffa599b6f71877c2a79c212f060d78"
+      "sha256": "5af5c616a39dd6f48b6cf4069fca2b36a427bfa237423cf49b870e65ab2f454f"
     },
     "nicks/consensus.py": {
       "mode": "100644",
@@ -110,7 +114,7 @@
     },
     "nicks/debate.py": {
       "mode": "100644",
-      "sha256": "9814c682b3416a084351efa629e2f23c3d29f714c42a479242c2cc9995896cc6"
+      "sha256": "c5ee16ee2d2a5de8fabd6d38d7e9a75570a173b94d0f6f55b1d7bffea2f53c43"
     },
     "nicks/delivery_integrity.py": {
       "mode": "100644",
@@ -118,7 +122,7 @@
     },
     "nicks/dev.py": {
       "mode": "100644",
-      "sha256": "8c3c12739f86e567a3cfc815bb92b027a76105ec0bd697494b478372c368d922"
+      "sha256": "a96fa76dddb3daa6c016db588d1b0cc4a45b85f75b3b6437abb23b26e6b8b48d"
     },
     "nicks/diagnostic.py": {
       "mode": "100644",
@@ -130,7 +134,7 @@
     },
     "nicks/evidence_delivery.py": {
       "mode": "100644",
-      "sha256": "a610df1dab900395dc42b3d332af5fbf213aae830c84f4ccfd22a7425b1f91b2"
+      "sha256": "93d3b936c95fc01efce04f11c7b19ce4f97c62912c2ff16ab8fd374f4767e3e0"
     },
     "nicks/evidence_recovery.py": {
       "mode": "100644",
@@ -142,7 +146,7 @@
     },
     "nicks/evil.py": {
       "mode": "100644",
-      "sha256": "3aaf9b10cbc4ed4637372ec5c2ea286f0e94b9202c5e32703880be56bb32df64"
+      "sha256": "4091a1225631f2e7fa24d79105191ffadfda2f24c3e6d8afbbc13cb28519cc86"
     },
     "nicks/federation.py": {
       "mode": "100644",
@@ -158,11 +162,11 @@
     },
     "nicks/judicial_evidence.py": {
       "mode": "100644",
-      "sha256": "f628c287ed46e30855b58a36bf29b692b2095741898ba50111b38b087d14f4d3"
+      "sha256": "6766c78f8d7362adc0ab545abb487c661dfaf5d0f0ad59c2088df64e9cbc53f9"
     },
     "nicks/judicial_protocol.py": {
       "mode": "100644",
-      "sha256": "e1b47cbffc7ca0bd486ea3ee09065695c7ab667d7537cc06d719d3f2b6a9cf15"
+      "sha256": "e75ad821fb32853f72e7ab83b3d8453b0c094faf6280f6fd39b46de2f87504a0"
     },
     "nicks/keyproxy.py": {
       "mode": "100644",
@@ -178,11 +182,11 @@
     },
     "nicks/neutral.py": {
       "mode": "100644",
-      "sha256": "52b5bc7510865608155df4183e1f63971263423de7e5839306ba6dadf975aa98"
+      "sha256": "6e6a3691c823b9dfe965f5d7688a9960a4e79471f4ea67a390b0102b5cbcae4d"
     },
     "nicks/nickquisition.py": {
       "mode": "100644",
-      "sha256": "c4088329b8f12c8da4a9860d79433d33f69d6ef44efb75c94ff287affc659b27"
+      "sha256": "f5afce7980057fc72da2cffc12ea84d2e87544524ad4e4f705d120ed695eb647"
     },
     "nicks/nq_live.py": {
       "mode": "100644",
@@ -190,7 +194,7 @@
     },
     "nicks/onboarding.py": {
       "mode": "100644",
-      "sha256": "1ce2eb9f7d16c941ad1f70f2450a786c47431285ac255621abcf274fcc6d50e0"
+      "sha256": "695e3238d33c63e38aff457713e3895634d2f02724dcc3361850dc4ae46131d7"
     },
     "nicks/packet.py": {
       "mode": "100644",
@@ -202,11 +206,11 @@
     },
     "nicks/plancritic.py": {
       "mode": "100644",
-      "sha256": "cff97e157ab465a61b152a24dc8209ebb7f023fa1ceb8be23b7474fb70f54f9e"
+      "sha256": "7d0b50278bca53cf14e100fcfbd2f7cfabb601e8d2ccbb4f2e5a4ca955179d86"
     },
     "nicks/policy.py": {
       "mode": "100644",
-      "sha256": "232b69af21b63623be9227b3ffa18da712d1d005c1d64d87fa9408e10e4e841b"
+      "sha256": "989e38b24d5ae5f7d18f9145e05b243a2fe2be20c8edd13101d74fcdfb31557c"
     },
     "nicks/preflight.py": {
       "mode": "100644",
@@ -226,11 +230,11 @@
     },
     "nicks/request_context.py": {
       "mode": "100644",
-      "sha256": "c27d123d0d1fd853ca907ab91799d289e194134b75624c923539548e47309660"
+      "sha256": "e15b050ed2797ba90c66c683e3cba32dc573291bb29ed6b804b5b78d67ab1f79"
     },
     "nicks/review.py": {
       "mode": "100644",
-      "sha256": "f69eb64aff0aed92e2fdef28df8b859c8c8b04cccf7059656edd9ccf8e829a70"
+      "sha256": "7fccf276e859fb5d398c192bc850163e8dcdb1a780fec65d7f80d6782a51a803"
     },
     "nicks/rework.py": {
       "mode": "100644",
@@ -250,23 +254,23 @@
     },
     "nicks/snapshot.py": {
       "mode": "100644",
-      "sha256": "8c7d7edda04f236ca74542065dfeea77da94f8516a4a958b913e762cc3794563"
+      "sha256": "17b2d5f32859e8e4e100e15dd1f66703340d3e1fb615193c26e36cc4a8da31f3"
     },
     "nicks/stats.py": {
       "mode": "100644",
-      "sha256": "5874f2bdc2d87d0fdd39a9bd40140c1751ae65a4766b913d637e8a2b84365456"
+      "sha256": "2297dec67c9f00c20c3599e4654b5478d4708db3c147a4e01431171a3121d49b"
     },
     "nicks/subscription.py": {
       "mode": "100644",
-      "sha256": "91efd3fdaa952cbebda79f037803c9c424f3fa108658c178e751ede5d11eed24"
+      "sha256": "c1aeefb072e4ee3576d48585bf4508bff5a49def49797f77db9faaf0b601efa0"
     },
     "nicks/telemetry.py": {
       "mode": "100644",
-      "sha256": "a6f272c70d77acb08e199cfabd69668fbf478eb285bb09ca7f6d9a4d8577845f"
+      "sha256": "26afc95883c3d90f4795a21563c06d87132110c4b831b59cad5664e751819270"
     },
     "nicks/testdesign.py": {
       "mode": "100644",
-      "sha256": "7169fe9da4ab5cec07e8f08c2cbf29cb6890d358048ad601e159f88bb42a0b3e"
+      "sha256": "3c239e6aea94a3c22ce0a93f92c481f9d8739ad1a24413b2d28c69bb1226d14f"
     },
     "nicks/usability.py": {
       "mode": "100644",
@@ -278,11 +282,19 @@
     },
     "pyproject.toml": {
       "mode": "100644",
-      "sha256": "98ede5a8f6d683dc6db6c26ca11fdc94a662fa83f005ec639c6a7fec4e67fc15"
+      "sha256": "9818ae108501f3241ba18052bb5da138e4a5f7743b771f4434efc89f04411ddd"
+    },
+    "skill/antigravity-nicks/SKILL.md": {
+      "mode": "100644",
+      "sha256": "3711f7af9af5a27c7c8f8cae8715c8ed651bb5268c03c26c918a9e6fe0c1853e"
+    },
+    "skill/antigravity-nicks/WORKFLOW.md": {
+      "mode": "120000",
+      "sha256": "707ec95323703c1ec62fb469a26bec6ea0226e28c4bb2089a16ffc5879043f03"
     },
     "skill/codex-nicks/SKILL.md": {
       "mode": "100644",
-      "sha256": "da993ca914489396ed6c33a78d03f1108245ea3e4568d4009798a6908323cf3c"
+      "sha256": "4e66fb5964fa1247e24033f0e5e274b9a3ea40350a381fb527969828eb47b488"
     },
     "skill/codex-nicks/WORKFLOW.md": {
       "mode": "120000",
@@ -290,7 +302,7 @@
     },
     "skill/nicks/SKILL.md": {
       "mode": "100644",
-      "sha256": "bf2c45d873e52fd9ba58c12b9d6a7aad364db59095a200704f72e28d173c4b6d"
+      "sha256": "ee366f0ec342e028d7b00252eea67551efc18ec0baeab0fb3a3a224f9943274b"
     },
     "skill/nicks/WORKFLOW.md": {
       "mode": "120000",
@@ -298,5 +310,5 @@
     }
   },
   "schema": 1,
-  "version": "v0.4.4"
+  "version": "v0.4.5"
 }

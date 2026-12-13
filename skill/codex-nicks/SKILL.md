@@ -24,7 +24,7 @@ state for delta-verdict inspection and any separately authorized next cycle. The
 automatic task-correction allowance; never start an additional cycle yourself or treat workflow completion
 as judicial approval.
 
-Configure `nicks config set subscriptions auto|claude-only|codex-only|both` and
+Configure `nicks config set subscriptions auto|all|both|claude-only|codex-only|antigravity-only` and
 `nicks config set mode hybrid|restricted` independently of the host. Use `--subscriptions` and `--mode`
 for new-job overrides; resume restores saved policy and rejects conflicting overrides. Restricted permits
 only authorized subscription destinations and guarantees neither source privacy nor application security.

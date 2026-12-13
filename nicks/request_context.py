@@ -17,6 +17,37 @@ LIMIT = 600_000
 HEADROOM = 60_000  # CLI/provider framing and subsequent runtime additions
 RUNNER_RESERVE = 16_000  # known-later runner configuration in paginated construction
 INLINE = 120_000
+# Providers that accept less than LIMIT in one request. Antigravity silently truncates a user message above ~192 KB
+# (measured), so requests bound for it are admitted only up to 240,000 - HEADROOM = 180,000 bytes/characters.
+PROVIDER_LIMITS = {"google": 240_000}
+
+import contextlib
+import contextvars
+
+_limit = contextvars.ContextVar("nicks_execution_limit", default=LIMIT)
+
+
+def limit_for(providers) -> int:
+    """The tightest request limit over the providers a call may reach."""
+    return min([LIMIT] + [PROVIDER_LIMITS.get(p, LIMIT) for p in providers or ()])
+
+
+def current_limit() -> int:
+    return _limit.get()
+
+
+@contextlib.contextmanager
+def execution_limit(value):
+    """Admission, inline/paged decisions and page splitting inside this scope use ``value`` (never above LIMIT)."""
+    token = _limit.set(min(LIMIT, int(value)))
+    try:
+        yield
+    finally:
+        _limit.reset(token)
+
+
+def provider_limit(*providers):
+    return execution_limit(limit_for(providers))
 
 
 def sizes(prompt, metadata=()):
@@ -28,9 +59,10 @@ def sizes(prompt, metadata=()):
 
 
 def check(prompt, metadata=(), *, pending_metadata=0):
-    check_request(prompt, LIMIT)
-    if max(sizes(prompt, metadata).values()) + pending_metadata > LIMIT - HEADROOM:
-        raise ValueError(f'complete request exceeds {LIMIT - HEADROOM} byte/character admission budget '
+    limit = current_limit()
+    check_request(prompt, limit)
+    if max(sizes(prompt, metadata).values()) + pending_metadata > limit - HEADROOM:
+        raise ValueError(f'complete request exceeds {limit - HEADROOM} byte/character admission budget '
                          f'({HEADROOM} reserved for downstream additions)')
     return prompt
 
@@ -66,13 +98,22 @@ def admit(prompt, out, metadata=()):
     return None
 
 
-def bundle(prompt, out):
+def relay_page_bytes():
+    """Relay page size: 60,000 bytes under the default limit (unchanged); under a provider limit, small enough that
+    a page still fits after JSON escaping (at most 3x for non-control UTF-8 text) with room for notes and framing."""
+    limit = current_limit()
+    if limit >= LIMIT:
+        return 60_000
+    return max(8_000, min(60_000, (limit - HEADROOM - 20_000) // 3))
+
+
+def bundle(prompt, out, page_bytes=60_000):
     raw = prompt.encode('utf-8')
     artifact = hashlib.sha256(raw).hexdigest()
     root = Path(out).resolve() / 'request-evidence' / artifact
     manifest = create_bundle(root, artifact, [dict(
         label='Complete original task: instructions, requirements and retained context (verbatim)', data=raw)],
-        page_bytes=60_000)
+        page_bytes=page_bytes)
     identity = manifest_hash(manifest)
     load_bundle(root, identity, artifact)
     return root, manifest, identity
@@ -119,7 +160,7 @@ def relay(prompt, out, invoke, timeout):
     from .evidence_bundle import read_page
     from .evidence_delivery import save
     from .nickquisition import _json_objects
-    root, manifest, identity = bundle(prompt, out)
+    root, manifest, identity = bundle(prompt, out, relay_page_bytes())
     pages = manifest['documents'][0]['pages']
     store = Path(out) / 'context-calls'
     deadline = time.monotonic() + timeout
@@ -179,12 +220,15 @@ def relay(prompt, out, invoke, timeout):
                 raise ValueError('missing private context notes')
             notes.append(dict(label=f'Private notes for original page {i} ({pid})', data=value['notes'].encode()))
         note_root = Path(out) / 'private-context-notes'
-        note_manifest = create_bundle(note_root, identity, notes)
+        # Under a provider limit (Antigravity) note pages are relay-sized so a retrieved page still fits after
+        # escaping; default-limit relays keep their original 120,000-byte note pages.
+        note_manifest = (create_bundle(note_root, identity, notes, relay_page_bytes()) if current_limit() < LIMIT
+                         else create_bundle(note_root, identity, notes))
         note_hash = manifest_hash(note_manifest)
         # Indexes themselves are requestable in bounded pages, regardless of
         # history length. No growing document/page list enters the envelope.
         idx = json.dumps({'original': manifest, 'notes': note_manifest}, ensure_ascii=False)
-        idx_root, idx_manifest, _ = bundle(idx, store / 'index')
+        idx_root, idx_manifest, _ = bundle(idx, store / 'index', relay_page_bytes())
         collections = {'original': (root, manifest, pages),
                        'notes': (note_root, note_manifest, [p for d in note_manifest['documents'] for p in d['pages']]),
                        'index': (idx_root, idx_manifest, idx_manifest['documents'][0]['pages'])}

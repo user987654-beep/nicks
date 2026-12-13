@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import base64
 import json
+import os
 import re
 import shutil
 import time
@@ -110,7 +111,8 @@ def envelope(text, key):
 
 def budget(text):
     from .evidence_bundle import check_request
-    return check_request(text, MAX_REQUEST)
+    from .request_context import current_limit
+    return check_request(text, min(MAX_REQUEST, current_limit()))
 
 
 def fits_execution_budget(text):
@@ -156,6 +158,32 @@ def _progress(manifest, receipts):
     return seen, history, repeated
 
 
+NOTES_SHARE = 0.4      # of a provider-limited request budget, for the judge's accumulated private notes
+MIN_NOTE = 300
+
+
+def note_allowance(manifest, notes, receipts, page, start=0):
+    """Characters one page acknowledgment's notes may use. MAX_NOTE by default. Under a smaller provider limit
+    (Antigravity) every request carries all earlier notes, so the allowance shares NOTES_SHARE of the budget over the
+    evidence still to be acknowledged; the notes then always fit, also in the completion request and on resume (the
+    value is derived only from accepted steps, so it is reproduced exactly)."""
+    from .request_context import HEADROOM, LIMIT, RUNNER_RESERVE, current_limit
+    limit = current_limit()
+    if limit >= LIMIT:
+        return MAX_NOTE
+    budget = limit - HEADROOM - RUNNER_RESERVE
+    used = len(json.dumps(json.dumps(notes, ensure_ascii=True), ensure_ascii=True))   # as admission measures it
+    seen, _, _ = _progress(manifest, receipts)
+    remaining = sum(page_size(manifest, p) for p in required_pages(manifest) if p not in seen and p != page)
+    remaining += page_size(manifest, page) - start if page is not None else 0
+    steps = max(1, -(-remaining // max(1, int(budget * 0.35))))       # page steps still to come, this one included
+    # Seven serialized bytes per character covers any script (non-ASCII text is escaped twice when measured).
+    # The floor never exceeds what is left of the notes share, so accepted notes can never crowd out the evidence:
+    # with very large evidence later pages get shorter (eventually empty) notes rather than a stalled delivery.
+    left = max(0, int(budget * NOTES_SHARE) - used - 64)
+    return max(0, min(MAX_NOTE, max(left // steps // 7, min(MIN_NOTE, left // 7 // 4))))
+
+
 def effective_task(purpose, task_contract=''):
     """Compose the caller's complete trusted task text for display and identity."""
     if not task_contract:
@@ -199,10 +227,12 @@ def _request(manifest, root_hash, purpose, notes, page=None, content=None, *, re
                       if page_range else '')
         suffix = (range_note + f'\nORIGINAL EVIDENCE PAGE {page} BEGIN\n{content}\nORIGINAL EVIDENCE PAGE END\n'
             'Read this original page in its indexed document context. Write notes ONLY about this page; earlier '
-            'notes are retained verbatim by the orchestrator and must not be copied or restated. Aim for 2000 '
-            'characters; the hard allowance is larger so substantive findings are not silently cut. Keep every substantive finding, dissent, '
+            'notes are retained verbatim by the orchestrator and must not be copied or restated. '
+            + (_note_guidance(note_allowance(manifest, notes, receipts, page, page_range[0] if page_range else 0)))
+            + 'Keep every substantive finding, dissent, '
             'uncertainty and needed original-page reference in your notes. Do not vote yet. Return exactly one JSON '
-            f'object: {{"ack":"{page}","manifest":"{root_hash}","notes":"your private notes, at most {MAX_NOTE} characters"}}. '
+            f'object: {{"ack":"{page}","manifest":"{root_hash}","notes":"your private notes, at most '
+            f'{note_allowance(manifest, notes, receipts, page, page_range[0] if page_range else 0)} characters"}}. '
             'If the material does not support a finding, say so rather than inventing one.')
     else:
         suffix = ('\nAll required original pages were delivered and acknowledged in earlier steps. This request '
@@ -224,6 +254,16 @@ def _request(manifest, root_hash, purpose, notes, page=None, content=None, *, re
         prompt = ('You are independently performing the complete TRUSTED TASK CONTRACT below.\n'
                   + prompt[len(intro):])
     return budget(prompt)  # includes the page, index, history, notes and all framing
+
+
+def _note_guidance(allowance):
+    if allowance == MAX_NOTE:       # default requests keep their historical bytes
+        return ('Aim for 2000 characters; the hard allowance is larger so substantive findings are not silently '
+                'cut. ')
+    if allowance == 0:
+        return ('This judge\'s notes allowance is used up: return an empty notes string; your earlier notes are kept. ')
+    return (f'This judge\'s requests are smaller, so keep notes concise: at most {allowance} characters for this '
+            'page (findings, not restatement). ')
 
 
 def page_size(manifest, page):
@@ -594,6 +634,12 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
             save(directory / 'invocation.json', asdict(res))
             tokens_in += res.tokens_in
             tokens_out += res.tokens_out
+            if not res.ok and (refusal := _recorded_refusal(directory)) is not None:
+                raise InvocationError(refusal, kind=kind)     # a refusal anywhere in the chain: move the judge
+            if not res.ok and _pre_inference_only(directory):
+                # No attempt reached a model (catalog, billing gate, admission): nothing is uncertain. The step is
+                # set aside (kept as evidence) so a resume makes this same step afresh.
+                _set_aside(store, directory)
             if not res.ok:
                 raise InvocationError(res, kind=kind)
             if not res.model:
@@ -649,11 +695,16 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
             # final submissions are outside this retry path.
             request = {'kind': 'page', 'page': page, 'sequence': len(receipts)+1,
                        'prompt_sha256': digest(prompt.encode('utf-8'))}
-            candidates = [d for d in sorted((store / 'steps').glob('*'))
-                          if (d / 'request.json').exists() and not (d / 'receipt.json').exists()
-                          and all(json.loads((d / 'request.json').read_text()).get(k) == request[k]
-                                  for k in ('kind', 'page', 'sequence'))]
-            directory = candidates[-1] if candidates else None
+            while True:
+                candidates = [d for d in sorted((store / 'steps').glob('*'))
+                              if (d / 'request.json').exists() and not (d / 'receipt.json').exists()
+                              and all(json.loads((d / 'request.json').read_text()).get(k) == request[k]
+                                      for k in ('kind', 'page', 'sequence'))]
+                directory = candidates[-1] if candidates else None
+                if directory is None or (directory / 'pending-step.json').exists() \
+                        or not _pre_inference_only(directory):
+                    break
+                _set_aside(store, directory)     # interrupted before it was set aside: nothing reached a model
             def page_action(directory):
                 if (scope['job_id'] != 'standalone'
                         and re.fullmatch(r'nq[0-9]+-(vote|deliberation)', scope['stage'])):
@@ -668,6 +719,10 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                     result = directory / 'invocation.json'
                     if not result.exists() or json.loads(result.read_text())['ok']:
                         _blocked(store, scope, directory, 'uncertain', 'interrupted page execution lacks a recoverable result; no duplicate inference')
+                    if (refusal := _recorded_refusal(directory)) is not None:
+                        # Interrupted after a safety refusal was saved: the identical page is never resent. The run
+                        # fails as refused (its ledger is kept), so the judge moves off the refusing provider.
+                        raise InvocationError(refusal, kind='page')
                     retry = store / 'ack-retry.json'
                     if retry.exists() and json.loads(retry.read_text()).get('sequence') == request['sequence']:
                         _blocked(store, scope, directory, 'exhausted', 'automatic acknowledgment retry allowance exhausted after failed invocation')
@@ -679,7 +734,8 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
             while True:
                 try:
                     ack = envelope(response, 'ack')
-                    if not isinstance(ack.get('notes'), str) or len(ack['notes']) > MAX_NOTE:
+                    allowance = note_allowance(active, notes, receipts, page, span[0] if span else 0)
+                    if not isinstance(ack.get('notes'), str) or len(ack['notes']) > allowance:
                         raise DeliveryError('judge notes exceed bounded transport; nothing was silently truncated')
                     if ack.get('ack') != page or ack.get('manifest') != bundle_hash:
                         raise DeliveryError('judge did not acknowledge the exact evidence page')
@@ -707,14 +763,16 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                     'Do not submit a ballot, conclusion, requests or complete object now. '
                     'Return ONLY this JSON shape, copying both identifiers exactly: '
                     + json.dumps({'ack': page, 'manifest': bundle_hash, 'notes': 'your notes about this page'})
-                    + f'. Notes must be a string of at most {MAX_NOTE} characters.\n')
+                    + f'. Notes must be a string of at most '
+                    f'{note_allowance(active, notes, receipts, page, span[0] if span else 0)} characters.\n')
                 retry_prompt, retry_span = page_request(active, bundle_hash, display_purpose, notes, page,
                     read_page(source, active, page), start=span[0] if span else 0,
                     receipts=receipts, task_contract=display_contract, correction=correction)
                 # Reserve BEFORE inference. A crash cannot renew this allowance.
                 save(retry, {'limit': MAX_ACK_RETRIES, 'used': 1, 'scope': scope,
                              'failed_step': str(directory.relative_to(store)), **request,
-                             'retry_prompt_sha256': digest(retry_prompt.encode('utf-8'))})
+                             'retry_prompt_sha256': digest(retry_prompt.encode('utf-8')),
+                             'reserved_at': time.time_ns()})
                 directory, step, response = call(retry_prompt, 'page', page, retry_span)
 
         def final_call():
@@ -766,6 +824,9 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                 except _CORRUPT:
                     _blocked(store, scope, failed, 'ineligible',
                              'completion recovery failed execution no longer validates; no inference; the allowance cannot be renewed')
+                if (target.exists() and not (target / 'pending-step.json').exists()
+                        and _pre_inference_only(target)):
+                    _set_aside(store, target)            # never reached a model: the recovery call is still unspent
                 if target.exists():
                     if (target / 'pending-step.json').exists() and not (target / 'receipt.json').exists():
                         try:
@@ -775,6 +836,8 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                         except _CORRUPT:
                             _blocked(store, scope, target, 'ineligible',
                                      'completion recovery result failed validation; no inference; the single recovery allowance is spent')
+                    if (refusal := _recorded_refusal(target)) is not None:
+                        raise InvocationError(refusal, kind='final')   # a saved refusal is not uncertain
                     _blocked(store, scope, target, 'uncertain',
                              'completion recovery execution was interrupted after dispatch; its result is uncertain; no duplicate inference; the recovery allowance is spent')
                 if not target.exists():
@@ -793,10 +856,15 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                 if (directory / 'request.json').exists() and not (directory / 'receipt.json').exists():
                     request = json.loads((directory / 'request.json').read_text())
                     if request.get('kind') == 'final' and request.get('sequence') == len(receipts) + 1:
+                        if not (directory / 'pending-step.json').exists() and _pre_inference_only(directory):
+                            _set_aside(store, directory)     # interrupted before it was set aside
+                            continue
                         candidates.append(directory)
             if candidates:
                 directory = candidates[-1]
                 if not (directory / 'pending-step.json').exists():
+                    if (refusal := _recorded_refusal(directory)) is not None:
+                        raise InvocationError(refusal, kind='final')   # a refusal is not uncertain: move judges on
                     _blocked(store, scope, directory, 'uncertain',
                              'interrupted final execution lacks a recoverable result; no duplicate inference')
                 return recover_pending(directory, 'final', None)
@@ -915,8 +983,10 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
                           notes=notes)
     except InvocationError as exc:
         (output / 'response.txt').write_text('')
+        _keep_selection(store, output)
         error = 'INCOMPLETE evidence delivery: ' + str(exc)[:500]
-        if exc.kind == 'final' and exc.result.error_class != 'refused':
+        if (exc.kind == 'final' and exc.result.error_class != 'refused'
+                and exc.result.dispatch_state != 'pre-inference-rejected'):
             steps = sorted((store / 'steps').glob('[0-9]' * 6))
             directory = steps[-1] if steps else None
             detail = 'failed final execution is never repeated; no duplicate inference'
@@ -928,7 +998,9 @@ def run(bundle_dir, bundle_hash, artifact, store, purpose, invoke, *, identity=N
             save(store / 'blocked.json', record)
             error = 'INCOMPLETE evidence delivery: ' + str(exc)[:300] + '; BLOCKED (uncertain): ' + detail + '. Resume cannot make progress.'
         return EvilResult(ok=False, error_class=exc.result.error_class, model=exc.result.model,
-                          error=error)
+                          error=error, dispatch_state=('pre-inference-rejected'
+                                                       if exc.result.dispatch_state == 'pre-inference-rejected'
+                                                       and exc.result.error_class != 'refused' else 'uncertain'))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         (output / 'response.txt').write_text('')
         limit = 1000 if isinstance(exc, Blocked) else 500
@@ -995,24 +1067,204 @@ def _verify_legacy(reference, manifest_hash, artifact, member, body, model):
 def invoke_existing(runner, provider, model, prompt, snapshot, out, timeout, *, bounded=False):
     """Use the existing adapters; bounded transports must not grow hidden context."""
     from .policy import RoleRunner
-    if provider == 'anthropic':
+    if provider in ('anthropic', 'google'):
         return runner.run(model, prompt, snapshot, out, timeout)
     if isinstance(runner, RoleRunner):
         return runner.run(prompt, snapshot, out, timeout, evidence_only=bounded)
     return runner.run(prompt, snapshot, out, timeout)
 
 
-def transport(prompt, job, member, stage, runner, provider, model, out, timeout):
+def _pre_inference_only(directory) -> bool:
+    """The step's saved invocation failed before ANY attempt reached a model (and holds no refusal)."""
+    try:
+        recorded = json.loads((Path(directory) / 'invocation.json').read_text())
+    except (OSError, ValueError):
+        return False
+    return (isinstance(recorded, dict) and recorded.get('ok') is False
+            and recorded.get('dispatch_state') == 'pre-inference-rejected'
+            and recorded.get('error_class') != 'refused' and _recorded_refusal(directory) is None)
+
+
+def _set_aside(store, directory) -> None:
+    """Move a step no model ever received to <store>/pre-inference-rejected/ (kept as evidence). A retry allowance
+    reserved for exactly this prompt is released first (it never reached a model), so a crash between the two steps
+    repeats both safely."""
+    from . import completion_recovery
+    store, directory = Path(store), Path(directory)
+    try:
+        prompt = digest((directory / 'prompt.txt').read_bytes())
+    except OSError:
+        prompt = None
+    # The automatic correction (ack-retry.json) and an explicit page-retry grant's use marker (*.used.json) are both
+    # reserved with the prompt they authorize; neither was spent if that prompt never reached a model.
+    # Only the reservation THIS call consumed is released: the latest one made for this prompt (an automatic and an
+    # explicit correction may carry identical prompt bytes; the earlier one was spent on a real inference).
+    # The choice is made once and saved in the step (release.json) before anything is deleted, so a resume after a
+    # crash releases the same reservation again (or nothing), never a second, earlier one.
+    choice = directory / 'release.json'
+    try:
+        chosen = json.loads(choice.read_text()).get('reservation')
+    except (OSError, ValueError, AttributeError):
+        matching = []
+        for reservation in [store / 'ack-retry.json', *sorted((store / 'page-retry-grants').glob('*.used.json'))]:
+            try:
+                record = json.loads(reservation.read_text())
+                if prompt and record.get('retry_prompt_sha256') == prompt:
+                    matching.append((record.get('reserved_at') or reservation.stat().st_mtime_ns, reservation))
+            except (OSError, ValueError, AttributeError):
+                pass
+        chosen = str(max(matching)[1].relative_to(store)) if matching else None
+        save(choice, {'reservation': chosen})
+        with choice.open('rb') as fh:
+            os.fsync(fh.fileno())
+        completion_recovery.fsync_dir(directory)
+    if chosen:
+        try:
+            (store / chosen).unlink(missing_ok=True)
+            completion_recovery.fsync_dir((store / chosen).parent)
+        except OSError:
+            pass
+    aside = store / 'pre-inference-rejected'
+    aside.mkdir(exist_ok=True)
+    os.replace(directory, aside / f'{directory.name}-{time.time_ns()}')
+    completion_recovery.fsync_dir(store / 'steps')
+
+
+def _recorded_refusal(directory):
+    """The saved result of an interrupted step when it was a safety refusal (its own class, or a refusal earlier in
+    its provider fallback chain that then failed otherwise), as a refused EvilResult; otherwise None."""
+    from dataclasses import fields
     from .evil import EvilResult
     try:
-        return _transport(prompt, job, member, stage, runner, provider, model, out, timeout)
+        recorded = json.loads((Path(directory) / 'invocation.json').read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(recorded, dict) or recorded.get('ok'):
+        return None
+    refused = recorded.get('error_class') == 'refused'
+    try:
+        chain = json.loads((Path(directory) / 'selection.json').read_text())
+        refused = refused or any(isinstance(x, dict) and x.get('error_class') == 'refused' for x in chain)
+    except (OSError, ValueError, TypeError):
+        pass
+    if not refused:
+        return None
+    result = EvilResult(**{f.name: recorded[f.name] for f in fields(EvilResult) if f.name in recorded})
+    result.error_class = 'refused'
+    return result
+
+
+def _keep_selection(store, output) -> None:
+    """A failed delivery keeps its steps' provider-selection ledgers in the run directory, so a safety-filter refusal
+    earlier in a fallback chain (e.g. a refusal, then quota) is remembered and that provider never asked again."""
+    entries = []
+    for d in sorted((Path(store) / 'steps').glob('[0-9]' * 6)):
+        try:
+            got = json.loads((d / 'selection.json').read_text())
+        except (OSError, ValueError):
+            continue
+        entries += [x for x in got if isinstance(x, dict)] if isinstance(got, list) else []
+    if entries:
+        (Path(output) / 'selection.json').write_text(json.dumps(entries, indent=2))
+
+
+def reachable_providers(runner, provider):
+    """Provider ids a call through ``runner`` may reach (a RoleRunner may fall back across providers)."""
+    from .policy import RoleRunner
+    if isinstance(runner, RoleRunner):
+        return runner.reachable_providers()
+    return [provider]
+
+
+def stored_limit(store):
+    """The limit a delivery already froze (execution-limit.json), else the default; never writes. ``store`` is the
+    delivery's run store: a blind stage's limit is frozen in its investigation root, the parent of that store's
+    ``delivery`` directory (see transport); a deliberation's in the store itself."""
+    from .request_context import LIMIT
+    store = Path(store)
+    record = next((d / 'execution-limit.json' for d in (store, store.parent) if (d / 'execution-limit.json').exists()
+                   and (d == store or store.name == 'delivery')), None)
+    if record is None:
+        return LIMIT
+    value = json.loads(record.read_text())['limit']
+    if type(value) is not int or not 0 < value <= LIMIT:
+        raise DeliveryError('frozen execution limit is invalid')
+    return value
+
+
+def frozen_limit(store, providers):
+    """The execution limit of one bounded delivery: the tightest limit among the providers it may reach, frozen in
+    the delivery store on first use so a resumed delivery repeats its original request bytes and page splits. A
+    delivery that predates provider limits (state without the record) keeps the default limit."""
+    from .request_context import LIMIT, limit_for
+    record = Path(store) / 'execution-limit.json'
+    if record.exists():
+        return stored_limit(store)
+    if Path(store).is_dir() and any(Path(store).iterdir()):
+        return LIMIT           # delivery state from before provider limits: keep its original layout and bytes
+    value = limit_for(providers)
+    if value < LIMIT:          # only provider-limited deliveries carry the record (default deliveries unchanged)
+        save(record, {'limit': value, 'providers': sorted(set(providers))})
+    return value
+
+
+def transport(prompt, job, member, stage, runner, provider, model, out, timeout):
+    from .evil import EvilResult
+    from .request_context import execution_limit
+    try:
+        store = delivery_store(job['id'], member, stage, provider, model, runner, prompt)
+        with execution_limit(frozen_limit(store, reachable_providers(runner, provider))):
+            return _transport(prompt, job, member, stage, runner, provider, model, out, timeout)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         Path(out).mkdir(parents=True, exist_ok=True)
         return EvilResult(ok=False, error_class='evidence',
                           error='INCOMPLETE evidence packaging: ' + str(exc)[:500])
 
 
-def delivery_store(job_id, member, stage, provider, model, runner=None):
+def _generations(job_id, member):
+    from .review import job_dir
+    try:
+        data = json.loads((job_dir(job_id) / 'bounded-investigations' / member / 'generations.json').read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def new_generation(job_id, member, stage, provider, model, runner=None):
+    """Durably start a fresh bounded delivery for this judge, stage and model (e.g. one deliberate retry after an
+    unusable answer): later deliveries use a new store; the earlier store, receipts and response are preserved."""
+    from .review import job_dir
+    key = stage + ':' + provider + ':' + str(model)
+    excluded = sorted(getattr(runner, 'exclude_providers', ()) or ())
+    if excluded:
+        key += ':exclude=' + ','.join(excluded)
+    data = _generations(job_id, member)
+    base = digest(key.encode())[:16]
+    data[base] = int(data.get(base, 0)) + 1
+    path = job_dir(job_id) / 'bounded-investigations' / member / 'generations.json'
+    save(path, data)
+    with path.open('rb') as fh:
+        os.fsync(fh.fileno())
+    return data[base]
+
+
+def delivery_progress(job_id, member, stage, provider, model, runner=None) -> bool:
+    """Whether this judge's bounded delivery already has accepted steps (pages the model acknowledged)."""
+    store = delivery_store(job_id, member, stage, provider, model, runner)
+    return any((store / 'delivery' / 'steps').glob('*/receipt.json'))     # the layout _transport runs in
+
+
+def ensure_generation(job_id, member, stage, provider, model, count, runner=None):
+    """At least ``count`` fresh deliveries for this judge, stage and model (idempotent across resume)."""
+    key = stage + ':' + provider + ':' + str(model)
+    excluded = sorted(getattr(runner, 'exclude_providers', ()) or ())
+    if excluded:
+        key += ':exclude=' + ','.join(excluded)
+    while int(_generations(job_id, member).get(digest(key.encode())[:16], 0)) < count:
+        new_generation(job_id, member, stage, provider, model, runner)
+
+
+def delivery_store(job_id, member, stage, provider, model, runner=None, prompt=None):
     """Directory of one judge's bounded delivery. A runner that excludes refusing providers gets its own fresh
     delivery (identity, receipts and notes start empty); the refused delivery stays untouched. Without exclusions the
     historical key is unchanged, so interrupted deliveries resume in place."""
@@ -1021,7 +1273,27 @@ def delivery_store(job_id, member, stage, provider, model, runner=None):
     excluded = sorted(getattr(runner, 'exclude_providers', ()) or ())
     if excluded:
         key += ':exclude=' + ','.join(excluded)
-    return job_dir(job_id) / 'bounded-investigations' / member / digest(key.encode())[:16]
+    generation = _generations(job_id, member).get(digest(key.encode())[:16], 0)
+    if generation:
+        key += f':generation={generation}'      # a deliberate fresh attempt (the earlier delivery stays untouched)
+    store = job_dir(job_id) / 'bounded-investigations' / member / digest(key.encode())[:16]
+    if stage == 'challenge' and prompt is not None and _frozen_request_differs(store, prompt):
+        # A challenge of a revised provisional assessment (or after a new blind attack) is a different request: it
+        # gets its own fresh delivery. The historical key still resumes an interrupted delivery of the same request.
+        key += ':request=' + digest(prompt.encode('utf-8'))[:16]
+        store = job_dir(job_id) / 'bounded-investigations' / member / digest(key.encode())[:16]
+    return store
+
+
+def _frozen_request_differs(store, prompt) -> bool:
+    manifest = Path(store) / 'bundle' / 'manifest.json'
+    if not manifest.exists():
+        return False
+    try:
+        original = json.loads(manifest.read_text())['documents'][0]['sha256']
+        return (Path(store) / 'bundle' / 'sources' / original).read_bytes() != prompt.encode('utf-8')
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return False
 
 
 BRIEF_IN_REQUEST = ' [contained byte for byte in the original request; delivered by its pages; requestable copy]'
@@ -1090,7 +1362,7 @@ def _transport(prompt, job, member, stage, runner, provider, model, out, timeout
     original_prompt = prompt
     if stage in ('attack', 'challenge') and hasattr(runner, 's') and not job.get('params', {}).get('rework'):
         from .policy import allows
-        if allows(runner.s, 'claude'):
+        if allows(runner.s, 'claude') or allows(runner.s, 'antigravity'):
             # Retain the tool-less adversary's existing sanitized source context,
             # but compose it BEFORE budgeting rather than adding invisible bytes.
             from .patchworker import source_context
@@ -1132,7 +1404,7 @@ def _transport(prompt, job, member, stage, runner, provider, model, out, timeout
             inline_text += (f"--- {e['label']} (exact original; sha256 {digest(raw)}; encoding base64; {len(raw)} bytes) ---\n"
                             + base64.b64encode(raw).decode('ascii') + '\n\n')
     inline_prompt = prompt + (('\n\nMANDATORY ORIGINAL SOURCE CONTEXT (classified and lossless):\n' + inline_text) if inline_text else '')
-    store = delivery_store(job['id'], member, stage, provider, model, runner)
+    store = delivery_store(job['id'], member, stage, provider, model, runner, original_prompt)
     if (fits_execution_budget(inline_prompt)
             and not has_archive and not (store / 'bundle' / 'manifest.json').exists()):
         return invoke_existing(runner, provider, model, inline_prompt, snap, out, timeout, bounded=True)

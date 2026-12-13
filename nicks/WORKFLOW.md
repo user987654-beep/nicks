@@ -1,7 +1,8 @@
 # Host-independent workflow
 
 The Python CLI owns scheduling, persistence, isolation, evidence and voting. Hosts only invoke it.
-Set `NICKS_HOST=codex|claude` for attribution and `NICKS_SUBSCRIPTION_PROFILE=auto|claude-only|codex-only|both`
+Set `NICKS_HOST=codex|claude|antigravity` for attribution and
+`NICKS_SUBSCRIPTION_PROFILE=auto|all|both|claude-only|codex-only|antigravity-only` (or a set such as `codex,antigravity`)
 for authorization, or use the equivalent config.json fields. Set `NICKS_RESTRICTED=1` for subscription workers only.
 Use `nicks config set subscriptions PROFILE`, `nicks config set mode hybrid|restricted`, and `nicks config show`
 for persistent defaults. High-usage Codex models (Astra) are never dispatched unless the user opts in with
@@ -51,16 +52,17 @@ Initial feature intake checks requirements before Architect dispatch. Clear requ
 consequential ambiguities pause for user answers and confirmation. See [requirements intake](../docs/REQUIREMENTS_INTAKE.md).
 It uses these same instructions and the existing validator. Alternatively, the host can inspect the repository
 and write a manifest with `--file`, then perform decomposition and revisions through `amend` and `revise`.
-A Codex host can take the Architect role throughout, including debate, without Claude, and a Claude host without Codex.
+Any host (Codex, Claude Code or Antigravity) can take the Architect role throughout, including debate, without the others.
 
 For a single unattended native invocation, first complete intake or supply `--approved-spec <spec.json>`
 (already approved by the user), or explicitly opt out with `--skip-clarification`. Then use
 `nicks dev deliver --repo <repo> --request-file <requirements>
---subscriptions codex-only|claude-only|both --mode restricted --max-seconds 7200`. This launches the installed
-skill in one fresh eligible strong Architect host session, Codex CLI or Claude Code (`NICKS_HOST` chooses when
-both are authorized; the only authorized one otherwise), using the existing private-home/private-tmp sandbox and
-ordinary engine commands below. A Claude host is headless with file and shell tools only; run each command in the
-foreground with a 600000 ms Bash timeout. Settings and all host/child evidence are retained under the printed `HOST`/`ENGINE_STATE` paths.
+--subscriptions codex-only|claude-only|antigravity-only|both|all --mode restricted --max-seconds 7200`. This launches
+the installed skill in one fresh eligible strong Architect host session, Codex CLI, Claude Code or Google Antigravity
+(drawn at random among the eligible ones unless `NICKS_HOST` names a preference; the only authorized one otherwise),
+using the existing private-home/private-tmp sandbox and ordinary engine commands below. Claude and Antigravity hosts
+are headless with file and shell tools only; run each command in the foreground and wait for it to finish (Claude:
+600000 ms Bash timeout). Settings and all host/child evidence are retained under the printed `HOST`/`ENGINE_STATE` paths.
 It does not merge user branches. A real final REJECT is a completed judicial outcome; a missing stage or ballot
 is incomplete. The host cannot change the engine or source repository; implementation uses existing Council worker worktrees.
 Delivery journals must be on durable storage: the default `~/.local/state/nicks` or a durable `NICKS_HOME`/
@@ -292,10 +294,10 @@ succeed only on small, unambiguous, independently verifiable tasks. Your decompo
 what makes them succeed. Use the host as Architect Nick or `dev plan --architect`; both use the same manifest and Python engine.
 
 **Default agents (no `dev_workers` / `council_composition` configured).** Each story is implemented by one
-subscription worker drawn at random: Luna or Haiku when both subscriptions are available, otherwise the available
-one. The final Council review is exactly three independent blind reviewers: 2 Luna + 1 Haiku or 1 Luna + 2 Haiku
-at random (order shuffled) when both are available, else three Luna or three Haiku. Free/OpenCode models are never
-used here. With neither subscription available the engine stops with an error. A reviewer whose model fails is
+subscription worker drawn at random among Luna, Haiku and Hydrogen (Antigravity), whichever are available. The
+final Council review is exactly three independent blind reviewers: one Luna, one Haiku and one Hydrogen when all
+three are available; with two, 2+1 of them with the majority drawn at random (order shuffled); with one, three of
+it. Free/OpenCode models are never used here. With no subscription Shorty available the engine stops with an error. A reviewer whose model fails is
 never replaced by another model: its slot stays unfilled, The Nickquisition refuses to convene, and
 `nicks resume <job>` retries the same model. Explicitly configured worker chains and compositions keep their own
 behaviour (e.g. `dev_workers: ["luna", "haiku", "free"]` restores free-worker failover).
@@ -367,7 +369,7 @@ the `PLAN_MD` path, where they can inspect or edit it.
 
    A task with a broken check, or with no discriminating check, is rejected; fix it in your revision. For tasks
    with prerequisites, "fails on the baseline" is expected.
-2. **Critique.** Run `nicks dev critique <plan>`. An independent Plan Critic (Haiku, then Luna) reads the request,
+2. **Critique.** Run `nicks dev critique <plan>`. An independent Plan Critic (Haiku, then Luna, then Hydrogen) reads the request,
    your manifest and the repository source, and looks for wrong assumptions, prescribed code that mishandles
    inputs, missing edge cases, bad dependencies, ambiguous criteria and checks that cannot discriminate. Read
    `critique/critique.md` in full.

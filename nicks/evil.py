@@ -618,18 +618,44 @@ def _finish_run(db, run: dict, res: EvilResult) -> dict:
                "raw_sha256": sha256_file(d / "events.jsonl") if (d / "events.jsonl").exists() else None,
                "response_sha256": sha256_file(resp) if resp.exists() else None,
                "response_bytes": resp.stat().st_size if resp.exists() else 0}
+    if not res.ok and getattr(res, "dispatch_state", None) == "pre-inference-rejected":
+        # Durable BEFORE the failure is committed: no model received this run's prompt (retryable, not a model
+        # failure). If this write fails the run stays 'running', which every resume treats as interrupted.
+        mark = d / PRE_INFERENCE_MARK
+        mark.write_text("pre-inference-rejected\n")
+        with mark.open("rb") as fh:
+            os.fsync(fh.fileno())
+        fd = os.open(d, os.O_RDONLY)          # the directory entry too, before the commit
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     db.execute(f"UPDATE adversary_runs SET {', '.join(f'{k}=?' for k in fields_)} WHERE id=?",
                (*fields_.values(), run["id"]))
     return {**run, **fields_, "notes": res.notes, "commands": res.commands}
+
+
+PRE_INFERENCE_MARK = "pre-inference-rejected"
+
+
+def reached_no_model(run: dict) -> bool:
+    """A failed run whose prompt no model ever received (catalog, login, admission, billing gate)."""
+    if run.get("status") == "failed" and run.get("error_class") == "billing_gate":
+        return True
+    # 'interrupted': the marker was durable but the process stopped before the failure was committed.
+    return run.get("status") in ("failed", "interrupted") and (Path(run["dir"]) / PRE_INFERENCE_MARK).exists()
 
 
 def _run_stage(db, job: dict, stage: str, prompt: str, runner: CodexRunner, timeout: float,
                challenges: int | None) -> dict:
     # Random boundary framing is part of the delivery purpose. Resume the exact
     # original request rather than rebuilding a differently framed request.
+    attack = db.latest_ok_run(job['id'], 'attack', member='evil') if stage == 'challenge' else None
     for prior in db.adversary_runs(job['id'], stage, member='evil'):
         if prior.get('challenges_decision') != challenges:
             continue
+        if attack and (prior.get('started_at') or 0) < (attack.get('finished_at') or 0):
+            continue    # framed before the successful blind attack existed (another judge's request): build anew
         directory = Path(prior['dir'])
         original = directory / 'original-prompt.txt'
         if not original.exists():

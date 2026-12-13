@@ -34,6 +34,7 @@ SECRET_GLOBS = [
     "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".npmrc", ".pypirc", ".netrc",
     ".git-credentials", ".htpasswd", "credentials", "credentials.json", "*credentials*.json",
     "service-account*.json", "secrets.*", "*.secret", "*.secrets", "*.tfstate", "*.tfstate.*", "*.tfvars",
+    "antigravity-oauth-token", "oauth_creds.json",       # the Antigravity / Gemini CLI login files, by exact name
 ]
 SECRET_ALLOW = {".env.example", ".env.sample", ".env.template", ".env.dist"}
 
@@ -42,6 +43,7 @@ REDACTIONS = [
     ("aws-access-key-id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})\b")),
     ("slack-token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b")),
+    ("google-oauth-token", re.compile(r"\b(?:ya29\.[A-Za-z0-9_-]{20,}|1//0[A-Za-z0-9_-]{20,})")),
     ("sk-api-key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
     ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
 ]

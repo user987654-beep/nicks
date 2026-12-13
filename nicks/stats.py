@@ -30,7 +30,7 @@ FEW = 5        # below this many comparable runs, comparisons are flagged as too
 
 
 def _dev_models() -> tuple[str, ...]:
-    """The default development workflow's subscription models (Luna, Haiku) as configured by default."""
+    """The default development workflow's subscription models (Luna, Haiku, Hydrogen) as configured by default."""
     from .config import Settings
     from .policy import DEV_ROLES
     subs = Settings().council_subscription
@@ -38,6 +38,12 @@ def _dev_models() -> tuple[str, ...]:
 
 
 DEV_MODELS = _dev_models()
+
+
+def _used(entry: str, models) -> bool:
+    """Was this default model (an id, or a Gemini family such as "hydrogen") among ``models``?"""
+    from .antigravity import in_family
+    return entry in models or any(in_family(m, entry) for m in models if isinstance(m, str))
 
 
 # --------------------------------------------------------------------------- journals
@@ -334,8 +340,8 @@ def aggregate(rs: list[dict], skipped: list[dict] | None = None) -> dict:
             "implementation_by_model": _impl_by_model(rs), "review_by_model": _review_by_model(rs),
             "tests_by_implementer": _tests_by_implementer(rs),
             "not_observed": {
-                "as_implementer": [m for m in DEV_MODELS if m not in impl_models],
-                "as_council_reviewer": [m for m in DEV_MODELS if not any(m in r["reviewer_models"] for r in rs)]},
+                "as_implementer": [m for m in DEV_MODELS if not _used(m, impl_models)],
+                "as_council_reviewer": [m for m in DEV_MODELS if not any(_used(m, r["reviewer_models"]) for r in rs)]},
             "note": (f"Descriptive only: {len(rs)} run(s); implementers {sorted(impl_models) or '—'}. Runs differ in "
                      "task, repository and request, so these figures do not show that one model is better."
                      + (f" Fewer than {FEW} runs: too few to compare." if len(rs) < FEW else "")),

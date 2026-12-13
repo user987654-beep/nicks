@@ -142,6 +142,18 @@ def response(run):
             'prompt_sha256': run['prompt_sha256'], 'sha256': sha256_bytes(raw), 'text': raw.decode('utf-8')}
 
 
+REFUSED_CHALLENGE = ("(Evil Nick's challenge was refused by the provider's safety filter; no challenge text exists. "
+                     "Evil Nick judges on its blind attack.)")
+
+
+def refusal(run):
+    """A refused Evil challenge as a frozen judicial original: attested by its run, carrying no response text."""
+    if run['status'] != 'failed' or run['error_class'] != 'refused' or (run['member'], run['stage']) != ('evil', 'challenge'):
+        raise ValueError('judicial refusal record is not a refused Evil challenge: ' + run['id'])
+    return {'id': run['id'], 'member': run['member'], 'stage': run['stage'], 'model': run['model'],
+            'prompt_sha256': run['prompt_sha256'], 'refused': True, 'text': REFUSED_CHALLENGE}
+
+
 def packet_row(db, job_id, round_):
     return db.one('SELECT * FROM nq_peer_packets WHERE job_id=? AND round=?', (job_id, round_))
 
@@ -168,7 +180,7 @@ def packet(db, job, rnd, *, create=False):
             raise ValueError('peer packet identity changed')
         for saved in value['messages']:
             run = db.one('SELECT * FROM adversary_runs WHERE id=?', (saved['id'],))
-            if not run or run['job_id'] != job['id'] or response(run) != saved:
+            if not run or run['job_id'] != job['id'] or (refusal(run) if saved.get('refused') else response(run)) != saved:
                 raise ValueError('peer packet original message changed')
             if saved['stage'] == f"nq{rnd['round']}-deliberation":
                 ballot_delivery(db, job, rnd, saved['member'], run, final=False)
@@ -193,7 +205,7 @@ def packet(db, job, rnd, *, create=False):
         run = db.one('SELECT * FROM adversary_runs WHERE id=?', (saved['id'],))
         if not run or run['job_id'] != job['id'] or (run['finished_at'] or 0)>rnd['opened_at']:
             raise ValueError('original investigation identity is ineligible')
-        msg = response(run)
+        msg = refusal(run) if saved.get('refused') else response(run)
         if {k:v for k,v in msg.items() if k!='text'} != saved:
             raise ValueError('original investigation differs from frozen evidence ancestry')
         if run['stage'] != 'challenge':

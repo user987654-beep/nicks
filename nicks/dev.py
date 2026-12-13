@@ -916,13 +916,14 @@ class WorkerPool:
             routes, problems = subscription_routes(settings)
             self.unavailable.update(problems)
             for r in routes:
-                role = next((k for k, v in settings.council_subscription.items()
-                             if f"{v.get('provider')}/{v.get('model')}" == r.route), None)
+                from .subscription import role_of
+                role = role_of(r, settings)          # the role the route was built for (two roles may share a family)
                 if role not in self.worker_order:
                     continue
                 spec = settings.council_subscription[role]
-                if r.kind != "codex":
-                    self.subs[role] = Worker(r.route, "claude-proposal", r.model, role, r, tuple(spec.get("args") or ()))
+                if r.kind != "codex":       # tool-less engines: a JSON proposal applied by the orchestrator
+                    self.subs[role] = Worker(r.route, f"{r.kind}-proposal", r.model, role, r,
+                                             tuple(spec.get("args") or ()))
                     continue
                 self.subs[role] = Worker(r.route, "codex", r.model, role, r, tuple(spec.get("args") or ()))
         from .router import Router
@@ -964,14 +965,25 @@ class WorkerPool:
         path = Path(plan["dir"]) / "implementers.json"
         with self._impl_lock:
             chosen = json.loads(path.read_text()) if path.exists() else {}
-            if story not in chosen:
-                role = dev_implementer(available)
-                chosen[story] = role
+            key, pool = story, available
+            if spec.get("microtask"):
+                # A prepared microtask runs only on a tool-capable worker (Codex); tool-less proposal workers (Haiku,
+                # Hydrogen) would reject it. Drawn and kept per task when the story's implementer cannot run it.
+                capable = [r for r in available if self.subs[r].engine in ("codex", "opencode")]
+                if not capable and "free" in self.worker_order and getattr(self, "router", None) is not None:
+                    return None          # no story preference: pick() falls through to the tool-capable free routes
+                story_role = chosen.get(story)
+                if capable and (story_role is None or story_role not in capable) and set(capable) != set(available):
+                    key, pool = f"microtask:{spec['id']}", capable
+            if key not in chosen:
+                role = dev_implementer(pool)
+                chosen[key] = role
                 tmp = path.with_name(path.name + ".tmp")
                 tmp.write_text(json.dumps(chosen, indent=2) + "\n")
                 os.replace(tmp, path)
-                self.log(f"story {story}: implementer {role} (drawn at random from {', '.join(available)})")
-            return chosen[story]
+                self.log(f"{'task ' + spec['id'] if key != story else 'story ' + story}: implementer {role} "
+                         f"(drawn at random from {', '.join(pool)})")
+            return chosen[key]
 
     def pick(self, excluded: set[str], prefer: str | None = None) -> Worker | None:
         """Thread-safe. Free routes keep the Router's per-route/local concurrency; a subscription route serves at
@@ -1031,7 +1043,7 @@ class WorkerPool:
                                 [msg], injected=True)
         from .policy import allows
         if (w.engine == "opencode" and self.s.restricted) or (w.engine != "opencode" and
-                not allows(self.s, "claude" if w.engine == "claude-proposal" else "codex")):
+                not allows(self.s, w.engine.removesuffix("-proposal"))):
             return WorkerResult(False, "unavailable", "worker excluded by execution policy", None, "", [])
         if microtask is not None:
             if w.engine not in ('opencode', 'codex') or not scope or not verify_commands:
@@ -1042,7 +1054,7 @@ class WorkerPool:
             else:
                 r = run_microtask(w.route_obj, microtask, scope, verify_commands, wt, out, timeout)
             return WorkerResult(r.ok, r.error_class, r.error, r.model, r.text, list(r.notes))
-        if w.engine == "claude-proposal":
+        if w.engine in ("claude-proposal", "antigravity-proposal"):
             from .neutral import ClaudeRunner, NeutralUnavailable
             from .patchworker import apply_proposal, source_context, SCHEMA
             if scope is None:
@@ -1053,10 +1065,20 @@ class WorkerPool:
                 "in an isolated worktree and run scope checks and tests. Return ONLY JSON matching " + SCHEMA +
                 "\nExplicit allowed scope: " + json.dumps(scope) + context)
             try:
-                runner = ClaudeRunner(sandbox=True, sandbox_extra_ro=self.s.sandbox_extra_ro,
-                                      sandbox_extra_rw=self.s.sandbox_extra_rw)
+                if w.engine == "antigravity-proposal":
+                    from .antigravity import AgyRunner
+                    from .subscription import toolless_run
+                    res = toolless_run(AgyRunner(sandbox=True, sandbox_extra_ro=self.s.sandbox_extra_ro,
+                                                 sandbox_extra_rw=self.s.sandbox_extra_rw),
+                                       "google", w.model, proposal_prompt, wt, out, timeout)
+                    runner = None
+                else:
+                    runner = ClaudeRunner(sandbox=True, sandbox_extra_ro=self.s.sandbox_extra_ro,
+                                          sandbox_extra_rw=self.s.sandbox_extra_rw)
                 from .request_context import relay, sizes, INLINE
-                if max(sizes(proposal_prompt).values()) > INLINE:
+                if runner is None:
+                    pass
+                elif max(sizes(proposal_prompt).values()) > INLINE:
                     res = relay(proposal_prompt, out,
                                 lambda p, d, t: runner.run(w.model, p, wt, d, t), timeout)
                 else:
@@ -1068,7 +1090,8 @@ class WorkerPool:
                 return WorkerResult(False, res.error_class, res.error, res.model, body, list(res.notes),
                                     dispatch_state=res.dispatch_state)
             if not res.model:
-                return WorkerResult(False, "attribution", "Claude worker did not report its actual model", None, body, list(res.notes))
+                return WorkerResult(False, "attribution", "tool-less worker did not report its actual model", None,
+                                    body, list(res.notes))
             try:
                 apply_proposal(wt, body, scope)
             except OSError as exc:
@@ -1284,6 +1307,13 @@ def _execute(db, settings, plan: dict, task: dict, pool: WorkerPool, log, deadli
     base_prompt = build_task_prompt(plan, spec)
     secrets_ = _secrets(settings)
     excluded: set[str] = set()
+    if spec.get("microtask") and isinstance(pool, WorkerPool):
+        # A prepared microtask runs only on tool-capable workers: never fall back onto a tool-less proposal worker
+        # (it would reject the task and send it to decomposition); without capacity the task stays pending.
+        tool_less = {w.route for w in pool.subs.values() if w.engine not in ("codex", "opencode")}
+        free_routes = "free" in pool.worker_order   # OpenCode routes (even while discovery is unavailable: wait)
+        if tool_less and (free_routes or any(w.engine in ("codex", "opencode") for w in pool.subs.values())):
+            excluded |= tool_less
     n = len(prior)
     for _ in range(attempt_limit):
         if deadline is not None and deadline - time.time() < 90:
@@ -1948,7 +1978,7 @@ def judgment_blockers(settings=None) -> list[str]:
     from .config import load_settings
     from .policy import allows
     settings = settings or load_settings()
-    checks = [billing.check(p) for p in ("openai", "anthropic") if allows(settings, p)]
+    checks = [billing.check(p) for p in ("openai", "anthropic", "google") if allows(settings, p)]
     if any(e.eligible for e in checks):
         return []
     return ["Nickquisition (no authorized eligible subscription): " + "; ".join(e.summary() for e in checks)]

@@ -4,7 +4,7 @@
 
 Council of Nicks builds and reviews software with independent AI agents, automated verification, and a three-judge verdict.
 
-Run every workflow—guided, unattended delivery, rework, and competing implementations—from Claude Code or Codex CLI. Choose your Claude subscription, your ChatGPT/Codex subscription, or both independently of the host.
+Run every workflow—guided, unattended delivery, rework, and competing implementations—from Claude Code, Codex CLI or Google Antigravity. Choose any combination of your Claude, ChatGPT/Codex and Google Antigravity subscriptions independently of the host.
 
 ## Meet the Nicks
 
@@ -41,14 +41,17 @@ Requires Python 3.10+, Git, Linux bubblewrap, and the CLI(s) logged in to the su
 ./install.sh
 ```
 
-The installer provides skills for Claude Code and Codex CLI, backed by the same `nicks` CLI and engine.
+The installer provides skills for Claude Code, Codex CLI and Google Antigravity (`agy`), backed by the same `nicks` CLI and engine.
 
 Choose **one** subscription configuration:
 
 ```sh
 nicks config set subscriptions claude-only  # Claude subscription
 nicks config set subscriptions codex-only   # ChatGPT/Codex subscription
-nicks config set subscriptions both         # Both subscriptions
+nicks config set subscriptions both         # Codex + Claude
+nicks config set subscriptions antigravity-only  # Google Antigravity subscription
+nicks config set subscriptions all          # All three
+nicks config set subscriptions codex,antigravity  # Any explicit set
 ```
 
 You can also use `auto` to detect available subscription logins. For subscription-only operation, set Restricted mode **before initialization**:
@@ -81,7 +84,7 @@ nicks review master
 nicks dev deliver --repo . --request "Describe the feature" --max-seconds 3600
 ```
 
-Delivery launches one headless host session as Architect Nick: Claude Code (Opus or Sonnet) or Codex CLI. If only one subscription is authorized, that one hosts. With both, `NICKS_HOST=claude` or `NICKS_HOST=codex` chooses, and Codex is the default. The Claude Code skill sets `NICKS_HOST=claude`. A Claude host gets only file and shell tools inside the same jail and drives the same `nicks` commands.
+Delivery launches one headless host session as Architect Nick: Claude Code (Opus or Sonnet), Codex CLI or Google Antigravity. If only one subscription is authorized, that one hosts. Otherwise `NICKS_HOST=claude|codex|antigravity` chooses, or the host is drawn at random. The Claude Code skill sets `NICKS_HOST=claude`. Claude and Antigravity hosts get only file and shell tools inside the same jail and drive the same `nicks` commands.
 
 Before a new feature reaches Architect, [requirements intake](docs/REQUIREMENTS_INTAKE.md) checks its intended behavior against project context. Unattended callers can supply `--approved-spec spec.json` or explicitly opt out with `--skip-clarification`; unanswered questions never become invented defaults. Accepted intake is reused, and execution/rework/judicial resumes do not repeat it.
 

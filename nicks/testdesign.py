@@ -239,7 +239,10 @@ def design(db, settings, plan: dict, log=lambda m: None, runner=None) -> dict:
     prompt = DESIGN_PROMPT.format(adv=ADV_DIR, run_hint=run_hint(plan), b=b, request=plan["request"],
                                   manifest=json.dumps(plan["manifest"], indent=2, ensure_ascii=False), sources=sources)
     from .policy import RoleRunner
-    runner = runner or RoleRunner(db, settings, "evil", writable=True, proposal_scope=[ADV_DIR + "/**"])
+    if runner is None:
+        from .policy import apply_planning_assignment
+        runner = apply_planning_assignment(db, settings, plan, RoleRunner(db, settings, "evil", writable=True,
+                                                                          proposal_scope=[ADV_DIR + "/**"]))
     record = {"generations": [], "at": time.time(), "context_included": included}
     for n in (1, 2):
         out = root / f"generation-{n}"

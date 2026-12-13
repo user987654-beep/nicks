@@ -328,7 +328,10 @@ def authorize(store, directory, expected_scope, reason, *, bundle_dir=None, dry_
         original = (directory / 'prompt.txt').read_bytes().decode('utf-8', 'strict')
     except (OSError, UnicodeError) as exc:
         raise DeliveryError('failed step prompt is unreadable or not UTF-8') from exc
-    check_recovery_budget(recovery_prompt(original, problem['category'], identity['manifest']))
+    from .evidence_delivery import stored_limit
+    from .request_context import execution_limit
+    with execution_limit(stored_limit(store)):     # the same limit the delivery's resume will apply
+        check_recovery_budget(recovery_prompt(original, problem['category'], identity['manifest']))
     expected = binding(store, directory, step, expected_scope, identity)
     grant = store / GRANT
     if dry_run:

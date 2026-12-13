@@ -34,11 +34,12 @@ def opencode_bin() -> str:
 @dataclass
 class Settings:
     rework_context: dict | None = None # immutable user-authorized child-cycle contract reference
-    host: str = "auto"                 # interaction environment, never a provider selector
-    subscription_profile: str = "auto" # auto, claude-only, codex-only, both
+    host: str = "auto"                 # deliver host (Architect Nick): auto = random among usable hosts
+    subscription_profile: str = "auto" # auto/all, claude-only, codex-only, antigravity-only, both (Codex + Claude),
+                                       # or an explicit set such as "codex,antigravity"
     authorized_subscriptions: list | None = None
     restricted: bool = False           # subscription-backed Council workers only
-    role_models: dict = field(default_factory=dict) # role -> [{provider: codex|claude, model: ...}]
+    role_models: dict = field(default_factory=dict) # role -> [{provider: codex|claude|antigravity, model: ...}]
     # How many independent reviewers to aim for, and the minimum for a non-degraded verdict.
     nicks: int = 5
     min_nicks: int = 2
@@ -82,6 +83,11 @@ class Settings:
     # ids) are refused everywhere (roles, Council, workers, critics) unless the user opts in with
     # `nicks config set high-usage-models on`; opted in, they are preferred first.
     neutral_openai_models: list = field(default_factory=lambda: ["sol", "terra"])
+    # Antigravity (Google): strong roles use Gemini families from agy's live model list at google_strong_effort,
+    # newest version first. Only Gemini models ever qualify (Claude models served through Antigravity and agy's
+    # orchestrator presets never do); exact ids such as "gemini-4-neon-high" are also accepted.
+    neutral_google_models: list = field(default_factory=lambda: ["neon", "carbon"])
+    google_strong_effort: str = "high"
     high_usage_models: list = field(default_factory=lambda: ["astra"])
     allow_high_usage_models: bool = False
     neutral_timeout: float = 480.0
@@ -91,12 +97,14 @@ class Settings:
     nq_timeout: float = 420.0
     nq_gate_timeout: float = 300.0
     # Hybrid Council: permanent subscription workers plus free workers, with subscription overflow when free
-    # capacity is exhausted. Slot kinds: "luna", "haiku" (named subscription workers) and "free".
+    # capacity is exhausted. Slot kinds: "luna", "haiku", "hydrogen" (named subscription workers) and "free".
     hybrid_council: bool = True
     council_composition: list = field(default_factory=lambda: ["luna", "haiku", "free", "free", "free"])
     council_subscription: dict = field(default_factory=lambda: {
         "luna": {"provider": "codex", "model": "gpt-6-luna", "args": ["-c", 'model_reasoning_effort="low"']},
-        "haiku": {"provider": "claude", "model": "claude-haiku-5-5"}})
+        "haiku": {"provider": "claude", "model": "claude-haiku-5-5"},
+        # A Gemini family (resolved against agy's live model list, newest first) at the given effort.
+        "hydrogen": {"provider": "antigravity", "model": "hydrogen", "effort": "low"}})
     subscription_concurrency: int = 2      # parallel instances per subscription route
     subscription_max_attempts: int = 10    # per job; the Nickquisition shares these subscriptions
     council_inline_bytes: int = 100_000    # changed files inlined into the Council prompt (tool-less workers)
@@ -134,9 +142,12 @@ class Settings:
     # Critic order and configs (V1D.1 diagnostic on the Round 1 plans: Haiku caught 3 of the 6 planner-prescribed defects,
     # Luna at medium effort 1, Luna at the Council's low effort 0; see docs/VALIDATION.md). Kept apart from
     # council_subscription so a critic configuration never becomes a Council review route.
-    dev_plan_critic_models: list = field(default_factory=lambda: ["haiku", "luna-medium"])
+    # Hydrogen (Antigravity) is last: it critiques only when neither default critic is available (e.g. under the
+    # antigravity-only profile), so the guided workflow never stalls for want of a critic.
+    dev_plan_critic_models: list = field(default_factory=lambda: ["haiku", "luna-medium", "hydrogen-medium"])
     dev_plan_critic_specs: dict = field(default_factory=lambda: {
-        "luna-medium": {"provider": "codex", "model": "gpt-6-luna", "args": ["-c", 'model_reasoning_effort="medium"']}})
+        "luna-medium": {"provider": "codex", "model": "gpt-6-luna", "args": ["-c", 'model_reasoning_effort="medium"']},
+        "hydrogen-medium": {"provider": "antigravity", "model": "hydrogen", "effort": "medium"}})
     dev_critic_timeout: float = 600.0
     dev_critic_context_bytes: int = 120_000
     dev_critic_file_bytes: int = 40_000
@@ -200,8 +211,8 @@ def set_config(key: str, value: str) -> dict:
         raise ValueError(f"cannot read {path}: {exc}") from exc
     if not isinstance(data, dict): raise ValueError("config.json must contain a JSON object")
     if key == "subscriptions":
-        if value not in ("auto", "claude-only", "codex-only", "both"): raise ValueError("subscriptions must be auto, claude-only, codex-only, or both")
-        data["subscription_profile"] = value
+        from .policy import canonical_profile
+        data["subscription_profile"] = canonical_profile(value)
         data.pop("authorized_subscriptions", None)
     elif key == "high-usage-models":
         if value not in ("on", "off"): raise ValueError("high-usage-models must be on or off")

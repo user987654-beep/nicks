@@ -45,6 +45,18 @@ def _sigterm(_signo, _frame):
     raise KeyboardInterrupt
 
 
+SUBSCRIPTIONS_HELP = ("auto (every detected subscription), all, both (Codex + Claude), codex-only, claude-only, "
+                      "antigravity-only, or a comma-separated set such as codex,antigravity")
+
+
+def _profile_arg(value: str) -> str:
+    from .policy import canonical_profile
+    try:
+        return canonical_profile(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _settings(args) -> Settings:
     return load_settings({
         "nicks": getattr(args, "nicks", None),
@@ -66,7 +78,14 @@ def _restore_policy(args, settings, saved):
                 getattr(args, "mode", None) is not None and
                 (args.mode == "restricted") != saved.get("restricted")):
             raise ValueError("job execution policy is pinned; create a new job to change subscriptions or mode")
+    # The saved policy restores the host that CREATED the job; the session acting as Good Nick now is this one.
+    settings.session_host = getattr(settings, "session_host", settings.host)
     return restore(settings, saved)
+
+
+def _session_host(settings):
+    """The host running this command (before a job's saved policy restored the creating host)."""
+    return getattr(settings, "session_host", None) or settings.host
 
 
 def _print_blocked(db, job_id, stream):
@@ -144,7 +163,7 @@ def cmd_config(args) -> int:
     from .policy import allows
     from .policy import resolve
     s = resolve(load_settings())
-    authorized = ", ".join(p for p in ("claude", "codex") if allows(s, p)) or "none"
+    authorized = ", ".join(p for p in ("claude", "codex", "antigravity") if allows(s, p)) or "none"
     print(f"host: {s.host}\nsubscriptions: {s.subscription_profile}\nauthorized: {authorized}\nmode: {'restricted' if s.restricted else 'hybrid'}")
     print(_high_usage_line(s))
     from .policy import role_model_notes
@@ -432,10 +451,38 @@ def cmd_evil(args) -> int:
     from .policy import RoleRunner, restore
     _restore_policy(args, settings, job["params"].get("execution_policy"))
     runner = RoleRunner(db, settings, "evil")
+    from . import nickquisition as nq
+    # Under a manual workflow the host is Good Nick, so Good is the host's provider and Evil/Neutral draw around it.
+    from .policy import PROVIDER_OF
+    # Created by whichever judicial command runs first (attack or challenge), before its dispatch.
+    # Only when Good's provider is known (the host is Good): otherwise a draw could give Good's provider to Evil.
+    assignment = nq.judicial_assignment(db, job["id"], settings, {"evil": runner},
+                                        create=_session_host(settings) in PROVIDER_OF,
+                                        good_provider=PROVIDER_OF.get(_session_host(settings)))
+    if (args.stage != "attack" and assignment and assignment.get("strict")
+            and not db.latest_ok_run(job["id"], "attack", member="evil")):
+        # A strict assignment reruns a failed blind attack on resume; it must not have seen the peers' conclusions.
+        print("[nicks] Evil Nick's blind attack has not succeeded; the challenge (which shows the other judges' "
+              f"conclusions) waits for it: run `nicks nickquisition run {job['id']}` or `nicks evil attack` first",
+              file=sys.stderr)
+        return EXIT_INSUFFICIENT
     print(f"[nicks] Evil Nick {args.stage} on job {job['id']} via {runner.version()} ...", file=sys.stderr, flush=True)
     if args.stage == "attack":
-        r = evil.attack(db, job["id"], runner, settings.evil_timeout, settings)
+        # The orchestrator's first-stage path: providers that refused this evidence are never asked again.
+        r, refused = nq._first_stage(db, job["id"], "evil", "attack", runner,
+                                     lambda rr: evil.attack(db, job["id"], rr, settings.evil_timeout, settings),
+                                     lambda m: print(f"[nicks] {m}", file=sys.stderr))
+        if r is None:
+            print("[nicks] " + nq.refusal_message("evil", "attack", refused), file=sys.stderr)
+            return EXIT_INSUFFICIENT
     else:
+        _, _, model = nq._member_runner(db, job["id"], "evil", {"evil": runner})   # the attack's actual identity
+        prov = db.latest_decision(job["id"], "good", "provisional")
+        if prov and any(c["error_class"] == "refused" and c["challenges_decision"] == prov["id"]
+                        and c["model"] in (model, None) for c in db.adversary_runs(job["id"], "challenge", member="evil")):
+            print(f"[nicks] Evil Nick's challenge of this provisional assessment was refused by {model}'s safety "
+                  "filter; the identical request is never resent. Evil votes on its blind attack.", file=sys.stderr)
+            return EXIT_INSUFFICIENT
         r = evil.challenge(db, job["id"], runner, settings.evil_timeout)
     resp = Path(r["dir"]) / "response.txt"
     for n in r.get("notes") or []:
@@ -462,6 +509,13 @@ def _neutral_runners(settings: Settings) -> dict:
         runners["anthropic"] = ClaudeRunner(sandbox=settings.sandbox, **kw)
     if allows(settings, "codex"):
         runners["openai"] = CodexRunner(sandbox=settings.sandbox, **kw)
+    if allows(settings, "antigravity") and settings.sandbox:
+        from .antigravity import AgyRunner
+        from .sandbox import SandboxUnavailable
+        try:
+            runners["google"] = AgyRunner(sandbox=True, **kw)
+        except SandboxUnavailable:
+            pass                    # provider_statuses reports Antigravity unavailable for the same reason
     return runners
 
 
@@ -498,8 +552,16 @@ def cmd_neutral(args) -> int:
         return EXIT_OK
     from .policy import restore
     _restore_policy(args, settings, job["params"].get("execution_policy"))
+    from .nickquisition import judicial_assignment, neutral_assignment
+    from .policy import PROVIDER_OF
+    from .nickquisition import _provider_of
+    # The job's one-judge-per-provider draw happens before its first judge, whichever command starts first.
+    good_provider = _provider_of(args.good_model) if args.good_model else PROVIDER_OF.get(_session_host(settings))
+    judicial_assignment(db, job["id"], settings, {}, create=good_provider is not None,
+                        good_provider=good_provider,
+                        neutral_provider=PROVIDER_OF.get(args.provider, args.provider) if args.provider else None)
     r = neutral.review(db, job["id"], settings, _neutral_runners(settings), good_model=args.good_model,
-                       force_provider=args.provider, log=lambda m: print(f"[nicks] neutral: {m}", file=sys.stderr, flush=True))
+                       force_provider=args.provider, assigned=neutral_assignment(db, job["id"]), log=lambda m: print(f"[nicks] neutral: {m}", file=sys.stderr, flush=True))
     sel = r["selection"]
     if args.json:
         print(json.dumps(r, indent=2, default=str))
@@ -770,7 +832,7 @@ def cmd_doctor(args) -> int:
     print_summary(report)
     check("discovery", report["can_operate"], f"{len(routes)} routes, {len(elig)} eligible under active policy")
     for r in routes:
-        if (args.route and r.route in args.route) or r.kind in ("codex", "claude"):
+        if (args.route and r.route in args.route) or r.kind in ("codex", "claude", "antigravity"):
             print(f"[{'ok' if r in elig else 'info'}] route {r.route}: {r.basis}; {r.reason}")
     print("[info] model details: nicks models (--all includes ineligible routes)")
     fams = sorted({r.diversity_key for r in elig})
@@ -829,7 +891,8 @@ def cmd_billing(args) -> int:
     """Pre-inference subscription gate and credit usage, read live from the accounts (no inference)."""
     from . import billing
     out = {}
-    for prov in ("anthropic", "openai"):
+    from .antigravity import agy_bin
+    for prov in ("anthropic", "openai") + (("google",) if Path(agy_bin()).exists() else ()):
         e = billing.check(prov, refresh=True)
         out[prov] = {"eligible": e.eligible, "reasons": e.reasons, "facts": e.facts, "source": e.source}
         if not args.json:
@@ -1224,7 +1287,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     init = sub.add_parser("init", help="automatically discover free/local capacity and connected subscriptions")
     init.add_argument("--json", action="store_true", help="machine-readable startup summary")
-    init.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"])
+    init.add_argument("--subscriptions", type=_profile_arg, metavar="PROFILE", help=SUBSCRIPTIONS_HELP)
     init.add_argument("--mode", choices=["hybrid", "restricted"])
     init.set_defaults(func=cmd_init)
 
@@ -1249,7 +1312,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-local", action="store_true", help="do not use local (loopback) inference routes")
     r.add_argument("--no-subscription", action="store_true",
                    help="free-only Council (no Luna/Haiku subscription workers or overflow)")
-    r.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"])
+    r.add_argument("--subscriptions", type=_profile_arg, metavar="PROFILE", help=SUBSCRIPTIONS_HELP)
     r.add_argument("--mode", choices=["hybrid", "restricted"])
     r.add_argument("--timeout", type=float, help="job wall-clock limit in seconds (default 540)")
     r.add_argument("--attempt-timeout", type=float, help="per-attempt limit in seconds (default 420)")
@@ -1261,7 +1324,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-local", action="store_true")
     s.add_argument("--timeout", type=float)
     s.add_argument("--attempt-timeout", type=float)
-    s.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"])
+    s.add_argument("--subscriptions", type=_profile_arg, metavar="PROFILE", help=SUBSCRIPTIONS_HELP)
     s.add_argument("--mode", choices=["hybrid", "restricted"])
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_resume)
@@ -1301,7 +1364,7 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--all", action="store_true", help="also list ineligible routes with reasons")
     m.add_argument("--cached", action="store_true", help="use the last discovery instead of querying OpenCode")
     m.add_argument("--no-local", action="store_true")
-    m.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"]); m.add_argument("--mode", choices=["hybrid", "restricted"])
+    m.add_argument("--subscriptions", type=_profile_arg, metavar="PROFILE", help=SUBSCRIPTIONS_HELP); m.add_argument("--mode", choices=["hybrid", "restricted"])
     m.add_argument("--json", action="store_true")
     m.set_defaults(func=cmd_models)
 
@@ -1310,7 +1373,7 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("stage", choices=["attack", "challenge"])
     ev.add_argument("job", nargs="?", help="job id or prefix (default: latest)")
     ev.add_argument("--timeout", type=float, help="seconds (default 480)")
-    ev.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"]); ev.add_argument("--mode", choices=["hybrid", "restricted"])
+    ev.add_argument("--subscriptions", type=_profile_arg, metavar="PROFILE", help=SUBSCRIPTIONS_HELP); ev.add_argument("--mode", choices=["hybrid", "restricted"])
     ev.add_argument("--json", action="store_true")
     ev.set_defaults(func=cmd_evil)
 
@@ -1318,11 +1381,11 @@ def build_parser() -> argparse.ArgumentParser:
     nn.add_argument("action", choices=["review", "status", "models"])
     nn.add_argument("job", nargs="?", help="job id or prefix (default: latest)")
     nn.add_argument("--good-model", help="Good Nick's own model id, so the draw can prefer a different model")
-    nn.add_argument("--provider", choices=["anthropic", "openai"],
+    nn.add_argument("--provider", choices=["anthropic", "openai", "google"],
                     help="operator override of the provider draw (recorded as operator-forced)")
     nn.add_argument("--probe", action="store_true", help="models: send a one-line prompt to each allowlisted model")
     nn.add_argument("--timeout", type=float, help="seconds (default 480)")
-    nn.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"]); nn.add_argument("--mode", choices=["hybrid", "restricted"])
+    nn.add_argument("--subscriptions", type=_profile_arg, metavar="PROFILE", help=SUBSCRIPTIONS_HELP); nn.add_argument("--mode", choices=["hybrid", "restricted"])
     nn.add_argument("--json", action="store_true")
     nn.set_defaults(func=cmd_neutral)
 
@@ -1369,7 +1432,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help='explicit, recorded exception to required review/reconciliation ordering (never fabricates coverage)')
     nq.add_argument("--round", type=int, help="show/verdict: round number (default: latest)")
     nq.add_argument("--json", action="store_true")
-    nq.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"]); nq.add_argument("--mode", choices=["hybrid", "restricted"])
+    nq.add_argument("--subscriptions", type=_profile_arg, metavar="PROFILE", help=SUBSCRIPTIONS_HELP); nq.add_argument("--mode", choices=["hybrid", "restricted"])
     nq.set_defaults(func=cmd_nickquisition)
 
     vd = sub.add_parser("verdict", help="record Good Nick's provisional or final decision (text on stdin or --file)")
@@ -1430,7 +1493,7 @@ def build_parser() -> argparse.ArgumentParser:
     dv.add_argument("--auto-rework-limit", type=int, choices=(0, 1),
                     help="plan/deliver: automatic corrections per task and final review scope (default 1; 0 disables)")
     dv.add_argument("--max-seconds", type=float, help="execute: time budget for this call (default dev_execute_seconds)")
-    dv.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"]); dv.add_argument("--mode", choices=["hybrid", "restricted"])
+    dv.add_argument("--subscriptions", type=_profile_arg, metavar="PROFILE", help=SUBSCRIPTIONS_HELP); dv.add_argument("--mode", choices=["hybrid", "restricted"])
     dv.add_argument("--json", action="store_true")
     dv.add_argument('--apply', action='store_true', help='recover-admission: append proven corrections (default: inspect only)')
     dv.add_argument('--evidence-root', help='recover-admission: copied plan evidence directory for a disposable/backup journal')
@@ -1441,7 +1504,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--route", action="append", help="limit --probe to these routes")
     d.add_argument("--include-blocked", action="store_true", help="also probe routes that are cooling down (quarantined providers are never probed)")
     d.add_argument("--no-local", action="store_true")
-    d.add_argument("--subscriptions", choices=["auto", "claude-only", "codex-only", "both"]); d.add_argument("--mode", choices=["hybrid", "restricted"])
+    d.add_argument("--subscriptions", type=_profile_arg, metavar="PROFILE", help=SUBSCRIPTIONS_HELP); d.add_argument("--mode", choices=["hybrid", "restricted"])
     d.add_argument("--clear", metavar="SCOPE", help="clear health/cooldown/quarantine for SCOPE (e.g. provider:opencode) or 'all'")
     d.set_defaults(func=cmd_doctor)
     return p

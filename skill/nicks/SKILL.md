@@ -23,8 +23,8 @@ Use `--subscriptions` / `--mode` only for new-job overrides. Restricted limits d
 application security.
 
 For initial unattended delivery use `nicks dev deliver`. With the Claude subscription authorized and
-`NICKS_HOST=claude`, it launches one headless Claude Code host (Opus/Sonnet) in the jail; with only Codex
-authorized it launches a Codex host. For a concluded REJECTED implementation, inspect the verdict and use
+`NICKS_HOST=claude`, it launches one headless Claude Code host (Opus/Sonnet) in the jail; with only Codex (or
+only Antigravity) authorized it launches that host. For a concluded REJECTED implementation, inspect the verdict and use
 `dev rework PLAN --from JOB` only with explicit user authorization, following the shared
 [rework command sequence](WORKFLOW.md#user-authorized-rework-of-a-rejection) and the returned child state.
 The engine owns the configured automatic task-correction allowance; never start an additional cycle

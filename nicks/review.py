@@ -182,6 +182,13 @@ def _log(msg: str) -> None:
     print(f"[nicks] {msg}", file=sys.stderr, flush=True)
 
 
+def _dispatched_model(attempt) -> str | None:
+    try:
+        return (Path(attempt["dir"]) / "dispatched-model.txt").read_text().strip() or None
+    except (OSError, KeyError, TypeError):
+        return None
+
+
 class ReviewExecutor:
     def __init__(self, db, settings: Settings, routes: list[Route], runner, log=_log):
         self.db = db
@@ -313,14 +320,42 @@ class ReviewExecutor:
         sub_attempts = sum(1 for a in self.db.attempts(job_id) if a["route"] in self.router.routes
                            and self.router.routes[a["route"]].multi)
         roles = {role: f"{v.get('provider')}/{v.get('model')}" for role, v in (self.s.council_subscription or {}).items()}
+        from .subscription import route_owner
+        borrowed = set()                          # route ids built for ANOTHER role of the same family
+        for role, rid in list(roles.items()):
+            built = self.router.routes.get(rid)
+            if built is not None and route_owner(built, self.s) not in (None, role):
+                roles[role] = f"{rid}#{role}"     # another role's route (same family): this role has no route of its own
+                if role == kind:
+                    borrowed.add(rid)             # ... and this slot never falls back onto it either
         if getattr(self, "strict", False):
             own = roles.get(kind)
             if own is None or sub_attempts >= self.s.subscription_max_attempts:
                 return []
-            return [(kind, lambda r, own=own: r.route == own, False)]
+            # Same-model retry: a family route (antigravity/hydrogen) resolves against the current catalog, so a job
+            # that already ran on it keeps the exact model it ran on, even if a newer version appeared since.
+            # The id we dispatched comes first (a misattributed response records another model as actual); a pin is
+            # only ever a model of the slot's own family that policy still allows.
+            from .policy import high_usage_block, in_family
+            current = self.router.routes.get(own)
+            family = current.family if current is not None else None
+            # The pin is job-wide: once any slot ran on a version, every slot of this route stays on it, so one job's
+            # reviews never mix Gemini versions and a retried slot never switches.
+            ran = [_dispatched_model(a) or a.get("actual_model") for a in self.db.attempts(job_id)
+                   if a["route"] == own]
+            ran = [m for m in ran if m and (family is None or m == family or in_family(m, family))
+                   and not high_usage_block(self.s, m)]
+            pin = ran[-1] if ran else None
+            if pin and current is not None and current.model != pin and current.provider == "antigravity":
+                # The family now resolves to another version: keep the pinned model while the catalog still offers it.
+                from .antigravity import agy_catalog
+                if pin in (agy_catalog() or []):
+                    import dataclasses
+                    self.router.routes[own] = dataclasses.replace(current, model=pin, name=f"{kind} ({pin})")
+            return [(kind, lambda r, own=own, pin=pin: r.route == own and (pin is None or r.model == pin), False)]
         if sub_attempts >= self.s.subscription_max_attempts:
             return [] if self.s.restricted else [free]
-        overflow = ("subscription overflow", lambda r: r.multi, True)
+        overflow = ("subscription overflow", lambda r: r.multi and r.route not in borrowed, True)
         if self.s.restricted:
             if kind in roles:
                 own = roles[kind]
@@ -336,7 +371,8 @@ class ReviewExecutor:
             return [free, overflow]
         own = roles[kind]
         return [(kind, lambda r, own=own: r.route == own, False),
-                ("subscription fallback", lambda r, own=own: r.multi and r.route != own, True), free]
+                ("subscription fallback", lambda r, own=own: r.multi and r.route != own and r.route not in borrowed,
+                 True), free]
 
     def _fallback_possible(self, job_id: str, slot: int, exclude: set[str]) -> bool:
         """A subscription replacement could run for this slot: budget left and an eligible, unblocked route."""
@@ -402,6 +438,11 @@ class ReviewExecutor:
                         "basis": route.basis, "status": "running", "started_at": time.time(), "dir": str(adir),
                         "prompt_sha256": prompt_sha,
                     })
+                    if route.model and route.model != route.family:
+                        # A family route's resolved id, recorded before dispatch: an interrupted strict slot resumes
+                        # on this exact model even if the catalog resolves the family differently afterwards.
+                        adir.mkdir(parents=True, exist_ok=True)
+                        (adir / "dispatched-model.txt").write_text(route.model)
                     self.db.set_slot(job_id, slot, "running")
             if route is None and getattr(self, "strict", False):
                 kind = self.slot_kinds[slot] if slot < len(self.slot_kinds) else "?"

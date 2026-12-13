@@ -280,7 +280,28 @@ def claude_usage(path: Path, complete: bool = True) -> dict:
     return _total(u)
 
 
-USAGE = {"opencode": opencode_usage, "codex": codex_usage, "claude": claude_usage}
+def antigravity_usage(path: Path, complete: bool = True) -> dict:
+    """Antigravity's stream-json ``result`` usage. It is CUMULATIVE for the session, so the last result counts
+    (input_tokens excludes cache reads, reported separately as cache_read_tokens; output_tokens includes thinking)."""
+    u = _empty("antigravity.result")
+    usage = None
+    for ev in _events(path):
+        if ev.get("event") == "result" and isinstance((ev.get("result") or {}).get("usage"), dict):
+            usage = ev["result"]["usage"]
+    if usage is None:
+        return u
+    raw = _numeric(usage)
+    base, out = _int(usage.get("input_tokens")), _int(usage.get("output_tokens"))
+    if not base and not out:
+        return u
+    read = _int(usage.get("cache_read_tokens"))
+    u.update(input_tokens=None if base is None else base + (read or 0), cached_input_tokens=read,
+             output_tokens=out, reasoning_tokens=_int(usage.get("thinking_tokens")),
+             usage_status="reported" if complete else "partial", usage_raw=json.dumps(raw))
+    return _total(u)
+
+
+USAGE = {"opencode": opencode_usage, "codex": codex_usage, "claude": claude_usage, "antigravity": antigravity_usage}
 
 
 # --------------------------------------------------------------------------- attribution

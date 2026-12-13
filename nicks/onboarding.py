@@ -137,7 +137,7 @@ def summary(settings, db, routes):
     active = [r for r in router.routes.values() if not router.blocked(r)[0]]
     free = [r for r in active if not r.local and r.kind == "opencode"]
     local = [r for r in active if r.local]
-    subs = [r for r in active if r.kind in ("codex", "claude")]
+    subs = [r for r in active if r.kind in ("codex", "claude", "antigravity")]
     checks = []
     for row in db.all("SELECT detail FROM onboarding_checks"):
         detail = json.loads(row["detail"])

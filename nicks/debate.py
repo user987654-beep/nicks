@@ -662,6 +662,8 @@ class Debate:
         if self._runner is None:
             from .policy import RoleRunner
             self._runner = RoleRunner(self.db, self.s, "evil", writable=True, text_only_fallback=True, retry_on_resume=True)
+            from .policy import apply_planning_assignment
+            apply_planning_assignment(self.db, self.s, self.plan, self._runner)
         return self._runner
 
     def _summary(self, state: dict, evs: list[dict]) -> dict:

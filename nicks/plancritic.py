@@ -17,6 +17,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from .sandbox import SandboxUnavailable
 from .snapshot import is_secret_path
 
 CRITIC_PROMPT = """You are the PLAN CRITIC of the Council of Nicks Development Engine. Claude, the Story Architect, has
@@ -154,11 +155,23 @@ def run_critic(db, settings, plan: dict, log=lambda m: None) -> dict:
                 res = CodexRunner(sandbox=settings.sandbox, model=spec["model"], extra_args=spec.get("args") or [],
                                   sandbox_extra_ro=settings.sandbox_extra_ro, sandbox_extra_rw=settings.sandbox_extra_rw
                                   ).run(prompt, snap, out, settings.dev_critic_timeout)
+            elif spec["provider"] == "antigravity":
+                from .antigravity import AgyRunner, expand, agy_catalog
+                from .subscription import toolless_run
+                catalog = agy_catalog() or []
+                hits = expand(spec["model"], catalog, spec.get("effort") or "low") or [spec["model"]]
+                allowed = [h for h in hits if not high_usage_block(settings, h)]   # newest id policy allows
+                if not allowed:
+                    raise NeutralUnavailable(high_usage_block(settings, hits[0]))
+                model = allowed[0]
+                res = toolless_run(AgyRunner(sandbox=settings.sandbox, sandbox_extra_ro=settings.sandbox_extra_ro,
+                                             sandbox_extra_rw=settings.sandbox_extra_rw),
+                                   "google", model, prompt, out, out, settings.dev_critic_timeout)
             else:
                 res = ClaudeRunner(sandbox=settings.sandbox, sandbox_extra_ro=settings.sandbox_extra_ro,
                                    sandbox_extra_rw=settings.sandbox_extra_rw
                                    ).run(spec["model"], prompt, out, out, settings.dev_critic_timeout)
-        except (EvilUnavailable, NeutralUnavailable) as exc:
+        except (EvilUnavailable, NeutralUnavailable, SandboxUnavailable) as exc:
             from .evil import EvilResult
             res = EvilResult(ok=False, error_class="auth", error=str(exc))
         text = (out / "response.txt").read_text(encoding="utf-8") if (out / "response.txt").exists() else ""
