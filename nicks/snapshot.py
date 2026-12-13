@@ -118,9 +118,9 @@ def _exclude_pathspecs() -> list[str]:
 
 
 def _numstat(root: str, base: str, tree: str) -> tuple[int, int, int, list[str]]:
-    out = git(["diff", "--numstat", "--no-renames", base, tree, *_exclude_pathspecs()], root)
+    out = git(["diff", "--numstat", "-z", "--no-renames", base, tree, *_exclude_pathspecs()], root)
     files, adds, dels, names = 0, 0, 0, []
-    for line in out.splitlines():
+    for line in out.split('\0'):
         parts = line.split("\t", 2)
         if len(parts) != 3:
             continue
@@ -131,7 +131,7 @@ def _numstat(root: str, base: str, tree: str) -> tuple[int, int, int, list[str]]
     return files, adds, dels, names
 
 
-def _extract_tree(root: str, tree: str, dest: Path) -> tuple[list[str], int]:
+def _extract_tree(root: str, tree: str, dest: Path, symlink_targets=None) -> tuple[list[str], int]:
     dest.mkdir(parents=True, exist_ok=True)
     excluded, count = [], 0
     proc = subprocess.Popen(["git", "archive", "--format=tar", tree], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -142,6 +142,10 @@ def _extract_tree(root: str, tree: str, dest: Path) -> tuple[list[str], int]:
                 if is_secret_path(member.name):
                     excluded.append(member.name)
                     continue
+                if member.issym() and symlink_targets is not None:
+                    # Preserve the Git link blob even when extraction correctly
+                    # refuses an absolute or escaping link. Never read its target.
+                    symlink_targets[member.name] = redact(member.linkname)[0]
                 try:
                     if has_filter:
                         tf.extract(member, dest, filter="data")
@@ -277,7 +281,7 @@ def capture(
         diff_text = git(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", base_sha, tree,
                          *_exclude_pathspecs()], root)
         files, adds, dels, names = _numstat(root, base_sha, tree)
-        all_changed = git(["diff", "--name-only", "--no-renames", base_sha, tree], root).splitlines()
+        all_changed = git(["diff", "--name-only", "-z", "--no-renames", base_sha, tree], root).split('\0')
         excluded_from_diff = [n for n in all_changed if is_secret_path(n)]
         if head_kind == "commit" and (head or "HEAD") == "HEAD":
             dirty = git(["status", "--porcelain", "--untracked-files=no"], root).strip()
@@ -299,8 +303,9 @@ def capture(
     snap_dir = job_dir / "snapshot"
     excluded_snapshot, nfiles, snap_redactions = [], 0, {}
     snap_dir.mkdir(parents=True, exist_ok=True)
+    symlink_targets = {}
     if tree:
-        excluded_snapshot, nfiles = _extract_tree(root, tree, snap_dir)
+        excluded_snapshot, nfiles = _extract_tree(root, tree, snap_dir, symlink_targets)
         snap_redactions = _redact_tree(snap_dir)
     digest = tree_digest(snap_dir)
     make_readonly(snap_dir)
@@ -328,5 +333,6 @@ def capture(
         "snapshot_dir": str(snap_dir),
         "snapshot_files": nfiles,
         "snapshot_digest": digest,
+        "symlink_targets": symlink_targets,
         "warnings": warnings,
     }

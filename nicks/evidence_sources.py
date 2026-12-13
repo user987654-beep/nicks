@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import codecs
 import hashlib
+import os
 import re
 from pathlib import PurePosixPath
 from pathlib import Path
@@ -164,14 +165,31 @@ def deleted_paths(diff: bytes) -> set[str]:
         blocks.append(current)
     deleted = set()
     for block in blocks:
-        old_line = git_path_value(next((x[4:] for x in block if x.startswith('--- ')), None))
-        new_line = git_path_value(next((x[4:] for x in block if x.startswith('+++ ')), None))
+        # Rename headers describe the removed old path even without any hunks.
+        rename_from = next((git_path_value(x[12:]) for x in block if x.startswith('rename from ')), None)
+        rename_to = next((git_path_value(x[10:]) for x in block if x.startswith('rename to ')), None)
+        if rename_from is not None and rename_to is not None:
+            deleted.add(rename_from)
+        old_line = git_path_value(next((x[4:].removesuffix('\t') for x in block if x.startswith('--- ')), None))
+        new_line = git_path_value(next((x[4:].removesuffix('\t') for x in block if x.startswith('+++ ')), None))
         old = old_line[2:] if old_line and old_line.startswith('a/') else old_line
         new = new_line[2:] if new_line and new_line.startswith('b/') else new_line
         deleted_mode = any(x.startswith('deleted file mode ') for x in block)
         if old is None or new is None:
             if deleted_mode:
-                raise ValueError('ambiguous reviewed diff deletion evidence')
+                # Empty and binary deletions have no ---/+++ pair. Git's
+                # deletion header names the same path on both sides; require
+                # that equality, including C quoting and spaces in filenames.
+                header = block[0][len('diff --git '):]
+                if header.startswith('"'):
+                    pair = re.fullmatch(r'("(?:\\.|[^"\\])*") ("(?:\\.|[^"\\])*")', header)
+                    left, right = (git_path_value(pair[1]), git_path_value(pair[2])) if pair else ('', '')
+                else:
+                    mid = len(header) // 2
+                    left, right = header[:mid], header[mid+1:] if header[mid:mid+1] == ' ' else ''
+                if old is not None or new is not None or not left.startswith('a/') or right != 'b/' + left[2:]:
+                    raise ValueError('ambiguous reviewed diff deletion evidence')
+                deleted.add(left[2:])
             continue
         if deleted_mode and new == '/dev/null':
             deleted.add(old)
@@ -186,9 +204,30 @@ def changed_sources(snapshot):
     deleted = set()
     found = []
     for rel in snapshot.get('changed_files', []):
+        if PurePosixPath(rel).is_absolute() or '..' in PurePosixPath(rel).parts:
+            raise ValueError('changed source path escapes snapshot: ' + rel)
         path = root / rel
+        if any(p.is_symlink() for p in path.parents if p != root and root in p.parents):
+            # A directory replaced by a link can leave deleted descendants in
+            # Git's no-renames path list. Prove removal without traversing it.
+            if not deleted and snapshot.get('diff_path'):
+                deleted = deleted_paths(Path(snapshot['diff_path']).read_bytes())
+            if rel in deleted:
+                continue
+            raise ValueError('changed source parent is a symlink: ' + rel)
+        links = snapshot.get('symlink_targets', {})
+        if rel in links:
+            from .snapshot import redact
+            if path.is_symlink():
+                if redact(os.readlink(path))[0] != links[rel]:
+                    raise ValueError('changed symlink differs from captured Git link: ' + rel)
+            elif path.exists() or not any(x.startswith(rel + ' (') for x in snapshot.get('excluded_from_snapshot', [])):
+                raise ValueError('captured symlink is missing or replaced: ' + rel)
+            found.append((rel, links[rel].encode('utf-8')))
+            continue
         if path.is_symlink():
-            raise ValueError('changed source is a symlink: ' + rel)
+            found.append((rel, os.fsencode(os.readlink(path))))
+            continue
         if not path.exists():
             if not deleted:
                 diff_path = snapshot.get('diff_path')
@@ -199,6 +238,13 @@ def changed_sources(snapshot):
                 continue
             raise ValueError('changed source is missing without explicit deletion: ' + rel)
         if not path.is_file():
+            # Git tracks a removed file/link here, not the replacement
+            # directory. Its new descendants have their own source entries.
+            if path.is_dir() and snapshot.get('diff_path'):
+                if not deleted:
+                    deleted = deleted_paths(Path(snapshot['diff_path']).read_bytes())
+                if rel in deleted:
+                    continue
             raise ValueError('changed source is not a regular file: ' + rel)
         found.append((rel, path.read_bytes()))
     return found

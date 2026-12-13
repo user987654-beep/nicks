@@ -545,6 +545,27 @@ def amend_plan(db, settings, plan_id: str, replace: str | None, fragment: dict, 
     if errs:
         raise PlanError("invalid amendment:\n- " + "\n- ".join(errs))
     new_ids = [t["id"] for t in fragment["tasks"]]
+    # Validate the resulting graph, including edges rewired from the replaced
+    # task. A fragment can be acyclic by itself while depending on a descendant.
+    graph = {tid: [
+        new for dep in row['spec']['depends_on']
+        for new in (new_ids if dep == replace else [dep])]
+        for tid, row in tasks.items() if tid != replace and row['status'] != 'superseded'}
+    graph.update({t['id']: t['depends_on'] for t in fragment['tasks']})
+    visiting, visited = set(), set()
+    def cyclic(tid):
+        if tid in visiting:
+            return True
+        if tid in visited:
+            return False
+        visiting.add(tid)
+        if any(cyclic(dep) for dep in graph.get(tid, [])):
+            return True
+        visiting.remove(tid)
+        visited.add(tid)
+        return False
+    if any(cyclic(tid) for tid in graph):
+        raise PlanError('invalid amendment: task dependencies contain a cycle')
     with db.tx():
         if replace is not None:
             db.set_dev_task(plan["id"], replace, "superseded", f"decomposed into {', '.join(new_ids)}: {reason}")
@@ -1899,10 +1920,14 @@ def execute_plan(db, settings, plan_ref: str | None = None, max_seconds: float |
                     try:
                         r = fut.result()
                     except Exception as exc:                              # never lose the plan to a thread error
-                        db.set_dev_task(plan["id"], tid, "pending", f"internal error: {exc!r}"[:500])
-                        r = {"task": tid, "status": "pending", "outcome": "error"}
+                        current = next(t for t in db.dev_tasks(plan['id']) if t['task_id'] == tid)
+                        # A failure while reporting an already persisted result
+                        # must not turn implemented work back into a new dispatch.
+                        status = 'pending' if current['status'] == 'running' else current['status']
+                        db.set_dev_task(plan['id'], tid, status, f'internal error: {exc!r}'[:500])
+                        r = {"task": tid, "status": status, "outcome": "error"}
                     executed.append({k: r.get(k) for k in ("task", "status", "outcome")})
-                    if r.get("outcome") in ("no-capacity", "paused", "attempts-exhausted", "admission-failed") and stop is None:
+                    if r.get("outcome") in ("no-capacity", "paused", "attempts-exhausted", "admission-failed", "error") and stop is None:
                         stop = r["outcome"]                               # finish what runs; start nothing new
                 integrations += integrate_pending(db, settings, db.dev_plan(plan["id"]), log)
         status = plan_status(db, plan["id"])
@@ -2014,30 +2039,36 @@ def conclude(db, plan_ref: str) -> dict:
                     "report": None, "blockers": blockers}
         raise DevError(f"The Nickquisition has not ruled on job {job_id} yet")
     reviewed_head = (job["snapshot"] or {}).get("head_commit")
-    status = VERDICT_STATUS.get(v["verdict"], "incomplete")
-    if reviewed_head != plan.get("head"):
+    from .nickquisition import publication_ready
+    released = publication_ready(db, job_id, v['round'])
+    verdict = v['verdict'] if released else 'INTEGRITY-FAILURE'
+    status = VERDICT_STATUS.get(verdict, 'incomplete')
+    live = [t for t in db.dev_tasks(plan['id']) if t['status'] != 'superseded']
+    if reviewed_head != plan.get("head") or not live or any(t['status'] != 'verified' for t in live):
         status = "stale-review"                # the plan changed after the review: judge the current state again
+        verdict = 'INCOMPLETE'
     dest = Path(plan["dir"]) / "verdict"
     dest.mkdir(exist_ok=True)
     dest.chmod(0o700)  # raw judicial archives may include sealed, incomplete submissions
-    shutil.copyfile(v["report_path"], dest / f"{job_id}-r{v['round']}-verdict.md")
-    shutil.copyfile(v["json_path"], dest / f"{job_id}-r{v['round']}-verdict.json")
     for suffix in ('md', 'json'):
-        (dest / f"{job_id}-r{v['round']}-verdict.{suffix}").chmod(0o600)
-    detail = dict(plan.get("detail") or {}, verdict={"job": job_id, "round": v["round"], "verdict": v["verdict"],
+        source = Path(v['report_path' if suffix == 'md' else 'json_path'])
+        if source.is_file():
+            target = dest / f"{job_id}-r{v['round']}-verdict.{suffix}"
+            shutil.copyfile(source, target)
+            target.chmod(0o600)
+    detail = dict(plan.get("detail") or {}, verdict={"job": job_id, "round": v["round"], "verdict": verdict,
+                                                    "verdict_as_recorded": v['verdict'],
                                                     "tally": v["tally"], "report": v["report_path"],
                                                     "reviewed_head": reviewed_head})
     db.set_dev_plan(plan["id"], status=status, detail=detail)
-    _event(plan, "concluded", verdict=v["verdict"], status=status, job=job_id)
+    _event(plan, "concluded", verdict=verdict, status=status, job=job_id)
     write_plan_md(db, plan["id"])
     try:                                       # terminal state: write the run report (recorded data only)
         from . import report
         report.write(db, plan["id"])
     except Exception as exc:                   # reporting never changes or blocks the verdict
         _log(f"report not written: {type(exc).__name__}: {exc}")
-    from .nickquisition import publication_ready
-    released = publication_ready(db, job_id, v['round'])
-    return {"plan": plan["id"], "status": status, "verdict": v["verdict"], "tally": v["tally"] if released else None,
+    return {"plan": plan["id"], "status": status, "verdict": verdict, "tally": v["tally"] if released else None,
             "job": job_id, "report": v["report_path"] if released else None, "sealed": not released}
 
 

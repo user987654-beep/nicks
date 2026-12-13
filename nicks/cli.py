@@ -272,7 +272,7 @@ def _dev_council(settings) -> tuple[list[str], list, object]:
     return kinds, [available[k] for k in dict.fromkeys(kinds)], CouncilRunner(make_runner(settings), settings)
 
 
-def cmd_review(args, settings=None, metadata=None, development=False) -> int:
+def cmd_review(args, settings=None, metadata=None, development=False, on_created=None) -> int:
     settings = settings or _settings(args)
     if args.no_subscription:
         settings.hybrid_council = False
@@ -311,8 +311,22 @@ def cmd_review(args, settings=None, metadata=None, development=False) -> int:
     # The optional tool-less context index can exceed Codex's input limit on
     # large repositories. Native Codex reviewers already have the entire frozen
     # snapshot: use that existing path, without truncating the diff or brief.
-    from .evidence_delivery import MAX_REQUEST
-    if (len(prompt.encode('utf-8')) > MAX_REQUEST and settings.restricted and routes
+    from .request_context import check, RUNNER_RESERVE
+    def check_review_request(value):
+        # Use the leaf runner's serialized budget, including configured model
+        # arguments and room for the command it constructs at dispatch.
+        for route in routes:
+            if route.kind not in ('codex', 'claude'):
+                continue  # Antigravity uses the provider-bounded relay.
+            spec = next((v for v in settings.council_subscription.values()
+                         if f"{v.get('provider')}/{v.get('model')}" == route.route), {})
+            check(value, [route.model, spec.get('args') or []], pending_metadata=RUNNER_RESERVE)
+    try:
+        check_review_request(prompt)
+        oversized = False
+    except ValueError:
+        oversized = True
+    if (oversized and settings.restricted and routes
             and all(r.kind == 'codex' and r.tools for r in routes)):
         (jd / 'original-inline-prompt.txt').write_text(prompt, encoding='utf-8')
         prompt = build_prompt(snap, Path(snap['diff_path']).read_text(encoding='utf-8'), args.brief,
@@ -321,14 +335,15 @@ def cmd_review(args, settings=None, metadata=None, development=False) -> int:
               'original inline prompt preserved', file=sys.stderr)
     # Admission covers the complete serialized request, including indexes and
     # the brief. A snapshot fallback can still be too large (e.g. a huge diff).
-    if any(r.kind == 'codex' for r in routes):
-        from .evidence_delivery import budget
+    if any(r.kind in ('codex', 'claude') for r in routes):
         (jd / 'admission-prompt.txt').write_text(prompt, encoding='utf-8')
-        budget(prompt)  # fail before scheduling any inference; never truncate
+        check_review_request(prompt)  # fail before scheduling any inference; never truncate
     print(f"[nicks] Council composition: {', '.join(kinds)}", file=sys.stderr)
     create_job(db, snap, prompt, settings, {**(metadata or {}), "brief": args.brief, "routes_filter": args.route or None,
                                             "slot_kinds": kinds, "hybrid": settings.hybrid_council,
                                             **({"strict_composition": True} if strict else {})}, job_id=job_id)
+    if on_created is not None:
+        on_created(job_id)
     if metadata and metadata.get('diagnostic'):
         from .diagnostic import bind_job
         bind_job(db, metadata['diagnostic'], job_id)
@@ -1056,8 +1071,16 @@ def cmd_dev(args) -> int:
             job = db.get_job(judgment_job(db, settings, db.dev_plan(plan['id'])))
             rc = EXIT_OK
         else:
-            rc = _dev_review(db, dev, db.dev_plan(plan["id"]), None, args.json)   # with the integration results
-            job = db.latest_job()
+            review_id = None
+            def bind_review(job_id):
+                nonlocal review_id
+                # Bind before execution too: an interrupted review remains resumable.
+                review_id = job_id
+                db.set_dev_plan(plan['id'], review_job=job_id, status='in-review')
+            rc = _dev_review(db, dev, db.dev_plan(plan["id"]), None, args.json, on_created=bind_review)
+            if review_id is None:
+                raise dev.DevError('final review did not create a job')
+            job = db.get_job(review_id)
         db.set_dev_plan(plan["id"], review_job=job["id"], status="in-review")
         dev.write_plan_md(db, plan["id"])
         print(f"FINAL_REVIEW_JOB: {job['id']}")
@@ -1175,7 +1198,7 @@ def cmd_dev(args) -> int:
     raise ValueError(f"unknown dev action {args.action}")
 
 
-def _dev_review(db, dev, plan: dict, task: str | None, as_json: bool, diagnostic=False) -> int:
+def _dev_review(db, dev, plan: dict, task: str | None, as_json: bool, diagnostic=False, on_created=None) -> int:
     if diagnostic:
         from . import diagnostic as diag
         from .policy import restore
@@ -1203,6 +1226,7 @@ def _dev_review(db, dev, plan: dict, task: str | None, as_json: bool, diagnostic
     settings = restore(load_settings(), (plan.get("detail") or {}).get("execution_policy"))
     from .auto_rework import metadata
     return cmd_review(build_parser().parse_args(argv), settings=settings, development=True,
+                      on_created=on_created,
                       metadata={'development': metadata(db, plan, task),
                                 'development_verification': dev.review_verification(db, plan, integ['head']),
                                 **({'rework': plan['detail']['rework']} if plan['detail'].get('rework') else {})})

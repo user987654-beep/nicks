@@ -109,7 +109,7 @@ def ballots(db, job_id: str, round_: int) -> dict[str, dict]:
                                            (job_id, round_))}
 
 
-BALLOT_PARSER = "v2-json"                  # recorded with every ballot the orchestrator collects
+BALLOT_PARSER = "v4-json-strict"           # historical parser IDs remain verifiable
 _VOTE_RE = re.compile(r"\{[^{}]*\"vote\"[^{}]*\}", re.S)     # legacy v1, kept ONLY to verify pre-V1D.1 ballots
 
 
@@ -126,10 +126,18 @@ def _ballot_fields(obj: dict, artifact: str) -> tuple[str | None, str | None, st
     return vote, why, None
 
 
-def _json_objects(text: str) -> list[dict]:
+def _json_objects(text: str, *, reject_duplicates=False) -> list[dict]:
     """Every top-level JSON object embedded in free text, decoded with the standard library (strings may contain any
     character, braces included)."""
-    dec, out, i = json.JSONDecoder(), [], 0
+    def pairs(items):
+        obj = {}
+        for key, value in items:
+            if key in obj:
+                raise ValueError(f'duplicate JSON key: {key!r}')
+            obj[key] = value
+        return obj
+    dec = json.JSONDecoder(object_pairs_hook=pairs) if reject_duplicates else json.JSONDecoder()
+    out, i = [], 0
     while (j := text.find("{", i)) >= 0:
         try:
             obj, end = dec.raw_decode(text, j)
@@ -143,10 +151,23 @@ def _json_objects(text: str) -> list[dict]:
 
 
 def parse_ballot(text: str, artifact: str) -> tuple[str | None, str | None, str | None]:
-    """Minimal control-plane ballot (v2): exactly one JSON object with vote/artifact/justification, found anywhere in the
+    """New ballots reject duplicate object keys, including keys nested in scope evidence."""
+    return _parse_ballot(text, artifact, reject_duplicates=True)
+
+
+def parse_ballot_v2(text: str, artifact: str) -> tuple[str | None, str | None, str | None]:
+    """Original v2 semantics, used only to verify historical ballots."""
+    return _parse_ballot(text, artifact, reject_duplicates=False)
+
+
+def _parse_ballot(text, artifact, *, reject_duplicates):
+    """Minimal control-plane ballot: exactly one JSON object with vote/artifact/justification, found anywhere in the
     output by real JSON decoding. Returns (vote, why, error). Rejects malformed, duplicate, conflicting and mismatched
     ballots; free-form text around the ballot is allowed and preserved elsewhere verbatim."""
-    found = [o for o in _json_objects(text or "") if "vote" in o]
+    try:
+        found = [o for o in _json_objects(text or "", reject_duplicates=reject_duplicates) if "vote" in o]
+    except ValueError as exc:
+        return None, None, 'ballot is not valid JSON: ' + str(exc)
     if not found:
         if re.search(r'"vote"\s*:', text or ""):
             return None, None, "ballot is not valid JSON"
@@ -171,7 +192,7 @@ def parse_ballot_v1(text: str, artifact: str) -> tuple[str | None, str | None, s
     return _ballot_fields(obj, artifact)
 
 
-PARSERS = {None: parse_ballot_v1, "v2-json": parse_ballot}
+PARSERS = {None: parse_ballot_v1, "v2-json": parse_ballot_v2, BALLOT_PARSER: parse_ballot}
 
 
 # --------------------------------------------------------------------------- objective gates
@@ -1711,7 +1732,7 @@ def verify(db, job_id: str, round_: int | None = None) -> dict:
         problems.append("evidence package was modified after the round opened")
     bs = ballots(db, job_id, rnd["round"])
     for m, b in bs.items():
-        if job.get("params", {}).get("rework") and (b.get("parser") != "v3-delta" or b["source"] != "collected-by-orchestrator"):
+        if job.get("params", {}).get("rework") and (b.get("parser") not in ('v3-delta', 'v4-delta-strict') or b["source"] != "collected-by-orchestrator"):
             problems.append(f"{NAMES[m]} lacks a fresh scoped Delta ballot")
         if hashlib.sha256(_canonical(b)).hexdigest() != b["record_sha256"]:
             problems.append(f"{NAMES[m]}'s ballot record does not match its hash")
@@ -1727,9 +1748,10 @@ def verify(db, job_id: str, round_: int | None = None) -> dict:
             if sha256_bytes(text.encode("utf-8")) != run["response_sha256"]:
                 problems.append(f"{NAMES[m]}'s raw vote output was modified")
             parser = PARSERS.get(b.get("parser"))
-            if b.get("parser") == "v3-delta" and job.get("params", {}).get("rework"):
+            if b.get("parser") in ('v3-delta', 'v4-delta-strict') and job.get("params", {}).get("rework"):
                 from . import rework
-                parser = lambda text, artifact: rework.parse_ballot(text, artifact, job, rnd)
+                parser = lambda text, artifact: rework.parse_ballot(text, artifact, job, rnd,
+                                                                   legacy=b['parser'] == 'v3-delta')
             if parser is None:
                 problems.append(f"{NAMES[m]}'s ballot names an unknown parser {b.get('parser')!r}")
                 continue

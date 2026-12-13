@@ -19,7 +19,7 @@ from .config import state_dir
 from .evidence_delivery import save
 from .evidence_sources import git_path_value
 
-PARSER = 'v3-delta'
+PARSER = 'v4-delta-strict'
 
 
 class RecoveryBlocked(dev.DevError):
@@ -87,7 +87,7 @@ def rejection(db, job_id, round_=None):
     for member, ballot in rows.items():
         if not ballot['valid'] or ballot['vote'] != 'REJECT':
             continue
-        if ballot.get('parser') == PARSER:
+        if ballot.get('parser') in ('v3-delta', PARSER):
             run = next(r for r in db.adversary_runs(job['id']) if r['id'] == ballot['vote_run'])
             original_response = (Path(run['dir']) / 'response.txt').read_text()
             raw = ballot_object(original_response)
@@ -637,9 +637,10 @@ def changed_quotes(job):
     return found
 
 
-def parse_ballot(text, artifact, job, rnd):
+def parse_ballot(text, artifact, job, rnd, *, legacy=False):
     """Scope admission only; the existing tally still decides, never this parser."""
-    from .nickquisition import parse_ballot as ordinary
+    from .nickquisition import parse_ballot, parse_ballot_v2
+    ordinary = parse_ballot_v2 if legacy else parse_ballot
     vote, why, err = ordinary(text, artifact)
     if err:
         return vote, why, err
