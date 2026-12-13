@@ -2,7 +2,7 @@
   "files": {
     "CHANGELOG.md": {
       "mode": "100644",
-      "sha256": "5645422eaf6c223ed01b5a0cf28fa5f5fea6126ed68ed914c8e04aed7a605b6b"
+      "sha256": "c9b8e771a566af28a2117c63b764e5c6b2d9caececec7d5058ae9cdde098d42f"
     },
     "NOTICE": {
       "mode": "100644",
@@ -10,7 +10,7 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "1fda34af9083c0fd2b297d3b58b9d26cfdb4ec2cf61d6463b94e577d06146263"
+      "sha256": "882cdb791bd55d5ab513a069c418db4683cfc0f1b013baee43fe853fbfd23e3e"
     },
     "bin/nicks": {
       "mode": "100755",
@@ -18,11 +18,11 @@
     },
     "docs/REQUIREMENTS_INTAKE.md": {
       "mode": "100644",
-      "sha256": "b9b7901c92da398bbb7b941cf188d619a94efc9a32db57182e1c3170cdbcaa11"
+      "sha256": "71d9c685a56e825e12ef7dd5c267f72c3a980c14ab1a0d122da6695dda8a5a92"
     },
     "docs/UPDATES.md": {
       "mode": "100644",
-      "sha256": "f06d2022ba124c92d016e23b80e99fc7d4d41fd6611af0a3fab71aa5188ee290"
+      "sha256": "b197c3f06e42aa76f6d1876b2a2dd986bcf9d357d43725494139b08ddd4fa73d"
     },
     "docs/images/architect-nick.png": {
       "mode": "100644",
@@ -58,7 +58,7 @@
     },
     "nicks/__init__.py": {
       "mode": "100644",
-      "sha256": "8e05d49041f45af2ae1eb4f8238623033146e2f75c3f02604a321e3a44080c6f"
+      "sha256": "1f461fc20c7d790ddaf69390d36388f7e897b81465c9682b9b570d303c795621"
     },
     "nicks/__main__.py": {
       "mode": "100644",
@@ -78,7 +78,7 @@
     },
     "nicks/auto_rework.py": {
       "mode": "100644",
-      "sha256": "57cba5d21650488dadb45fc80c6d6c7faab984e337e226f9735d2f3d94424143"
+      "sha256": "ffd34877c9cb52464ad1696233e4c492ee57565629013d2048fdaf5ca4038925"
     },
     "nicks/ballot_recovery.py": {
       "mode": "100644",
@@ -94,7 +94,7 @@
     },
     "nicks/cli.py": {
       "mode": "100644",
-      "sha256": "4eda5046e2d970a9e4d6da847a41943df5c9f390ad3405c6451c6b3563bd2eda"
+      "sha256": "4fc1d6a0e73251d1e5ec8bfac80602dccc5f7ea6408efb7a67a1e53ab56f4dba"
     },
     "nicks/competing.py": {
       "mode": "100644",
@@ -130,7 +130,7 @@
     },
     "nicks/dev.py": {
       "mode": "100644",
-      "sha256": "380b7a30e8eadeec52a67a7ed6aed9643f2e3bd14569606ff8843f17aa98caa9"
+      "sha256": "d8a67db3756a8c4dbedc85a1c5b02037ddc568a34cd9d348302cf89d3f8b2d42"
     },
     "nicks/diagnostic.py": {
       "mode": "100644",
@@ -240,13 +240,17 @@
       "mode": "100644",
       "sha256": "30fb30256f061105b09ce11d07bdcad1c076ca173612d936aa6995800ab04cd8"
     },
+    "nicks/requirements_context.py": {
+      "mode": "100644",
+      "sha256": "166236cd3ca0f3fb2806f335f998a2a9fb3624c85797cc08f6b977cd4b890ee3"
+    },
     "nicks/review.py": {
       "mode": "100644",
       "sha256": "0f6b5f398891be258c5a01e4604f93761fde644fda6bbe16594b66fe12e393f3"
     },
     "nicks/rework.py": {
       "mode": "100644",
-      "sha256": "e63a704dbfbd44f18c0b73aaac0172cb1479a91b473ec79c5011ffa5cc1faea9"
+      "sha256": "06c6b10ac529a89e40b76e9d4fc0cef006f026b393e32b036cab8887c01ee359"
     },
     "nicks/router.py": {
       "mode": "100644",
@@ -282,7 +286,7 @@
     },
     "nicks/update.py": {
       "mode": "100644",
-      "sha256": "8c314e1af213cf3c7f027c9c8b7d9451ed4b50c159c47c4c950393096e783d7d"
+      "sha256": "c0381710140cdc3fde81b06563e4bf07aa1e2f821c0caa0ddab7f7f60d18f7a6"
     },
     "nicks/usability.py": {
       "mode": "100644",
@@ -294,7 +298,7 @@
     },
     "pyproject.toml": {
       "mode": "100644",
-      "sha256": "242bfc265a1c09afbb2e5bcfc2b63534d729fc097dcbbb10b86cfeb02b7c4f94"
+      "sha256": "d1bef458c9d2d6f1e064548860bade68b2d8c629334cf678132c609440ac40a8"
     },
     "skill/antigravity-nicks/SKILL.md": {
       "mode": "100644",
@@ -323,8 +327,12 @@
     "tests/test_ballot_recovery.py": {
       "mode": "100644",
       "sha256": "108bf28cbbbf37af8a9bc4766863fd705cef10c15568f5ff0f45e8ab165edd7a"
+    },
+    "tests/test_release_v0411.py": {
+      "mode": "100644",
+      "sha256": "fd58fdb8ca91ee7803819e7fa797fe4ddca06bf57e20c62b44528a5777d77d09"
     }
   },
   "schema": 1,
-  "version": "v0.4.10"
+  "version": "v0.4.11"
 }

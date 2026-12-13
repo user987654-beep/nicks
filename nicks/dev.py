@@ -870,26 +870,32 @@ tests unless the task explicitly says to.
 """
 
 
-def build_task_prompt(plan: dict, spec: dict) -> str:
+def build_task_prompt(plan: dict, spec: dict, *, correction=None) -> str:
+    from .requirements_context import NOTE, Renderer, plan_context
+    renderer = Renderer()
     m = plan["manifest"]
     story = next((s for s in m.get("stories", []) if s["id"] == spec["story"]), {"id": spec["story"], "title": ""})
+    feature = renderer.text(m.get('feature', ''), 'feature')
+    title = renderer.text(story.get('title', ''), 'story title')
+    narrative = renderer.text(story.get('narrative') or '', 'story narrative')
+    goal = renderer.text(spec['goal'], 'task goal')
     bullet = lambda xs: "\n".join(f"- {x}" for x in xs) or "- (none)"
-    ctx = ""
-    if plan.get('request'):
-        ctx += '\nOriginal user requirements (verbatim):\n' + plan['request'] + '\n'
+    ctx = '\n' + NOTE + plan_context(plan, renderer) + '\n'
+    if story.get('acceptance'):
+        ctx += '\nRelevant story acceptance:\n' + renderer.json(story['acceptance'], 'story acceptance') + '\n'
     if m.get("architecture"):
-        ctx += f"\nArchitecture notes from the architect:\n{m['architecture']}\n"
+        ctx += '\nArchitecture notes from the architect:\n' + renderer.text(m['architecture'], 'architecture') + '\n'
     if m.get("constraints"):
         ctx += "\nProject constraints:\n" + bullet(m["constraints"]) + "\n"
     if spec.get("context"):
-        ctx += f"\nTask context:\n{spec['context']}\n"
-    if (plan.get('detail') or {}).get('rework'):
+        ctx += '\nTask context:\n' + renderer.text(spec['context'], 'task context') + '\n'
+    if correction:
         from .rework import brief
-        ctx += '\n' + brief(plan['detail']['rework'])
-        ctx += '\nRetained acceptance obligations (preserve meaningful coverage):\n' + json.dumps(plan['detail']['rework']['obligations'], indent=2)
+        ctx += '\n' + brief(correction, renderer=renderer)
+        ctx += '\nCorrect only these findings within the original scope. Preserve all requirements.\n'
     if spec.get('acceptance_history'):
         ctx += ('\nEarlier story obligations retained across this correction (original criteria and provenance):\n'
-                + json.dumps(spec['acceptance_history'], indent=2, ensure_ascii=False)
+                + renderer.json(spec['acceptance_history'], 'acceptance history')
                 + '\nPreserve mandatory behavior AND its meaningful regression coverage. Tests may be rewritten, '
                 'renamed or moved; do not drop a required case merely because the current suite passes. '
                 'In your normal final response, map affected earlier cases to current test locations and explain '
@@ -898,10 +904,12 @@ def build_task_prompt(plan: dict, spec: dict) -> str:
         from .testdesign import contract_context
         ctx += contract_context(plan)              # CONTRACT tests only; holdout tests never reach a worker
     return TASK_PROMPT.format(
-        feature=m.get("feature", ""), story_id=story["id"], story_title=story.get("title", ""),
-        story_narrative=(story.get("narrative") or "") + "\n", task_id=spec["id"], goal=spec["goal"], context=ctx,
-        context_files=bullet(spec["context_files"]), scope=bullet(spec["scope"]), acceptance=bullet(spec["acceptance"]),
-        verify="\n".join(f"  $ {v}" for v in spec["verify"]), out_of_scope=bullet(spec["out_of_scope"]))
+        feature=feature, story_id=story['id'], story_title=title,
+        story_narrative=narrative + '\n', task_id=spec['id'], goal=goal, context=ctx,
+        context_files=bullet(spec['context_files']), scope=bullet(spec['scope']),
+        acceptance=bullet([renderer.text(a, f'task acceptance {i}') for i, a in enumerate(spec['acceptance'])]),
+        verify='\n'.join(f'  $ {v}' for v in spec['verify']),
+        out_of_scope=bullet([renderer.text(a, f'task exclusion {i}') for i, a in enumerate(spec['out_of_scope'])]))
 
 
 # --------------------------------------------------------------------------- workers
@@ -1345,9 +1353,9 @@ def _execute(db, settings, plan: dict, task: dict, pool: WorkerPool, log, deadli
     if impl_failures >= settings.dev_max_impl_failures:
         return _give_up(db, settings, plan, tid, spec, impl_failures, None, log)
     prefer = pool.implementer(plan, spec) if isinstance(pool, WorkerPool) else None   # raises: no subscription
+    base_prompt = build_task_prompt(plan, spec, correction=task.get('_prompt_rework'))
     db.set_dev_task(plan["id"], tid, "running")
     tdir = Path(plan["dir"]) / "tasks" / tid
-    base_prompt = build_task_prompt(plan, spec)
     secrets_ = _secrets(settings)
     excluded: set[str] = set()
     if spec.get("microtask") and isinstance(pool, WorkerPool):
@@ -2382,6 +2390,8 @@ def review_brief(db, plan: dict, tasks: list[str], integ: dict | None = None) ->
     obligations once per distinct record, and delta hunks already visible verbatim in that diff are named, not
     repeated. Without it, history is rendered in full."""
     from .history_context import FinalDiff, compact_delta, dedupe_obligations
+    from .requirements_context import NOTE, Renderer, approved, document, original_request, plan_context
+    renderer = Renderer()
     plan = db.dev_plan(plan["id"]) or plan     # fresh detail: a caller's plan may predate the integration runs
     final_diff = _final_review_diff(integ)
     compact = final_diff is not None
@@ -2390,8 +2400,8 @@ def review_brief(db, plan: dict, tasks: list[str], integ: dict | None = None) ->
     out = [f"Development Engine plan {plan['id']}: the ACCUMULATED change of task(s) {', '.join(tasks)} against the "
            f"plan's original base {plan['base_sha'][:12]}, implemented by Council workers and verified per task.",
            f"Feature: {plan['manifest'].get('feature', '')}"]
-    request = plan.get('request') or ''
-    out += ['Original user requirements (verbatim):\n' + request,
+    request = original_request(plan)
+    out += [NOTE + plan_context(plan, renderer),
             'Review the accumulated task scope and its relevant story obligations against these original requirements. '
             'A narrower task list does not erase an omitted user requirement. Unrelated stories remain outside this '
             'review; flag scope conflicts rather than inventing additional work.']
@@ -2403,21 +2413,16 @@ def review_brief(db, plan: dict, tasks: list[str], integ: dict | None = None) ->
         if text in obligations:
             return 'See ' + obligations[text] + ' (same exact text).'
         obligations[text] = location
-        return text
-    accepted = (plan.get('detail') or {}).get('intake')
+        return renderer.text(text, location)
+    accepted = approved(plan)
     if accepted:
-        from .intake import specification
-        value = json.loads(specification(dict(accepted, status='accepted'), request))
-        out.append('Approved feature specification SHA256: ' + accepted['spec_id'])
+        value = document(accepted)
         for key, items in value.items():
             if key == 'original_request':
                 continue  # identical original request was validated and delivered above
             if isinstance(items, list) and all(isinstance(item, str) for item in items):
                 for i, item in enumerate(items, 1):
-                    label = f'approved {key} {i}'
-                    out.append(label + ': ' + obligation(item, label))
-            else:
-                out.append('approved ' + key + ': ' + json.dumps(items, ensure_ascii=False))
+                    obligations.setdefault(item, f'approved specification {key}[{i-1}] above')
     stories = {specs[tid]['spec']['story'] for tid in tasks}
     for story in plan['manifest'].get('stories', []):
         if story['id'] in stories:
@@ -2425,20 +2430,17 @@ def review_brief(db, plan: dict, tasks: list[str], integ: dict | None = None) ->
             for i, item in enumerate(story.get('acceptance', []), 1):
                 label = f"story {story['id']} acceptance {i}"
                 out.append(label + ': ' + obligation(item, label))
-    if (plan.get('detail') or {}).get('rework'):
-        from .rework import brief
-        out.append(brief(plan['detail']['rework']))
-        out.append('Preserved acceptance obligations: ' + json.dumps(plan['detail']['rework']['obligations'], indent=2))
     records, carried = dedupe_obligations([(tid, specs[tid]['spec'].get('acceptance_history') or [])
                                            for tid in tasks])
     if compact and records:
         out.append('PRIOR ACCEPTANCE OBLIGATIONS of the corrections below (not superseded by their narrower goals). '
                    'Each distinct record appears once; a correction names the records it carries by "ref":\n'
-                   + json.dumps(records, indent=2, ensure_ascii=False))
+                   + renderer.json(records, 'prior acceptance obligations'))
     for tid in tasks:
         t = specs[tid]
         r = t.get("result") or {}
-        out.append(f"Task {tid} ({r.get('model') or r.get('worker') or '?'}): {t['spec']['goal']}")
+        out.append(f"Task {tid} ({r.get('model') or r.get('worker') or '?'}): "
+                   + renderer.text(t['spec']['goal'], f'task {tid} goal'))
         out += ['  - acceptance: ' + obligation(a, f'task {tid} acceptance {i}')
                 for i, a in enumerate(t['spec']['acceptance'], 1)]
         out.append(f"  - permitted scope: {', '.join(t['spec']['scope'])}")
@@ -2449,7 +2451,7 @@ def review_brief(db, plan: dict, tasks: list[str], integ: dict | None = None) ->
                            + ', '.join(carried[tid]) + ' (records above, under PRIOR ACCEPTANCE OBLIGATIONS)')
             else:
                 out.append('Prior acceptance obligations for this correction (not superseded by its narrower goal):\n'
-                           + json.dumps(t['spec']['acceptance_history'], indent=2, ensure_ascii=False))
+                           + renderer.json(t['spec']['acceptance_history'], 'task ' + tid + ' acceptance history'))
             out.append('Check changed/deleted tests against these obligations and the correction delta below. '
                        'Equivalent test rewrites are allowed; passing tests or reviewer agreement alone do not '
                        'establish retained coverage. Record current test locations or the exact unresolved gap.')

@@ -13,27 +13,16 @@ from .evidence_delivery import save
 
 
 def metadata(db, plan, task_id):
-    from . import intake
+    from .requirements_context import approved
     result = {'plan': plan['id'], 'task': task_id, 'request': plan['request'],
               'manifest': plan['manifest'],
               'specs': {t['task_id']: t['spec'] for t in db.dev_tasks(plan['id'])}}
-    detail = plan.get('detail') or {}
-    accepted = detail.get('intake')
+    try:
+        accepted = approved(plan)
+    except (ValueError, OSError) as exc:
+        raise dev.DevError('approved specification cannot be verified: ' + str(exc)) from exc
     if accepted:
-        try:
-            text = intake.specification(dict(accepted, status='accepted'), plan['request'])
-        except (ValueError, OSError) as exc:
-            raise dev.DevError('approved specification cannot be verified: ' + str(exc)) from exc
-        result['approved_specification'] = {
-            'text': text,
-            'sha256': accepted['spec_id']}
-    else:
-        inherited = (detail.get('rework') or {}).get('original_requirements', {}).get('approved_specification')
-        if inherited is not None:
-            if (not isinstance(inherited, dict) or not isinstance(inherited.get('text'), str)
-                    or intake.digest(inherited['text'].encode('utf-8')) != inherited.get('sha256')):
-                raise dev.DevError('inherited approved specification identity mismatch')
-            result['approved_specification'] = deepcopy(inherited)
+        result['approved_specification'] = accepted
     return result
 
 
@@ -381,10 +370,8 @@ def _resume(db, settings, plan_id, ledger, log):
         if s.dev_preflight and not dev.preflight_gate(db, s, plan, task, plan['head'], log):
             return _stop(db, plan_id, ledger, 'frozen verification failed preflight')
         work = deepcopy(task)
-        work['spec']['context'] = (work['spec'].get('context', '') + '\n' + rework.brief(c)
-                                  + '\nFrozen task requirements and reviewed candidate:\n'
-                                  + json.dumps(c['frozen'], ensure_ascii=False)
-                                  + '\nCorrect only these findings within the original scope. Preserve all requirements.')
+        # Transient prompt context only: the DB task spec and sealed contract stay intact.
+        work['_prompt_rework'] = c
         cycle['status'] = 'implementing'
         _save(db, plan_id, ledger)
         outcome = dev._execute(db, s, plan, work, pool, log, c['deadline'], c['parent']['head'])
@@ -482,7 +469,10 @@ def _review(db, settings, plan, cycle, wt, log, *, frozen=None):
             shutil.rmtree(jd)
         snap = capture(str(wt), jd, base=c['parent']['head'], head=cycle['head'], merge_base=False,
                        max_diff_bytes=settings.max_diff_bytes)
-        brief = rework.brief(c) + '\nFrozen requirements:\n' + json.dumps(frozen, ensure_ascii=False)
+        from .requirements_context import NOTE, Renderer, frozen_view
+        renderer = Renderer()
+        brief = (NOTE + rework.brief(c, renderer=renderer) + '\nFrozen requirements:\n'
+                 + renderer.json(frozen_view(frozen, c), 'frozen requirements'))
         prompt = build_prompt(snap, Path(snap['diff_path']).read_text(), brief,
                               inline_limit=settings.council_inline_bytes,
                               context_bytes=settings.review_context_bytes, context_file_bytes=settings.review_context_file_bytes,
@@ -506,12 +496,15 @@ def _reconcile(db, settings, job, c, folder):
     else:
         if (out / 'started.json').exists():
             raise dev.DevError('reconciliation interrupted; original response retained for manual recovery')
+        from .requirements_context import NOTE, Renderer, frozen_view
+        renderer = Renderer()
         prompt = ('Reconcile every independent review against the frozen requirements and source. Preserve '
                   'attribution and dissent, explain closure or continued failure for EVERY inherited blocker ID. '
                   'Return an explicit Decision: approve, request-changes, or needs-investigation with reasons. '
                   'No further automatic implementation is allowed; unresolved findings go to the independent '
                   'Delta Nickquisition. Do not invent consensus or cast a judicial ballot.\n'
-                  + rework.packet(job) + '\nFrozen requirements:\n' + json.dumps(c.get('frozen') or job['params']['development'])
+                  + NOTE + rework.packet(job, renderer=renderer) + '\nFrozen requirements:\n'
+                  + renderer.json(frozen_view(c.get('frozen') or job['params']['development'], c), 'frozen requirements')
                   + '\n\n' + '\n\n'.join(f'Nick {label}, verbatim:\n{text}'
                                           for label, _, text in evil.council_responses(db, job['id'])))
         from .evidence_delivery import budget

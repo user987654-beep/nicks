@@ -194,7 +194,7 @@ def prepare(db, settings, plan_id, job_id, seconds, *, automatic=None):
         parent = {'plan': plan['id'], 'job': job['id'], 'round': verdict['round'], 'artifact': verdict['artifact'],
                   'head': plan['head'], 'tree': job['snapshot']['head_tree'], 'state': str(db.path),
                   'evidence_sha256': nq_round_hash(db, job['id']), 'verdict': 'REJECTED'}
-        contract = {'version': 1, 'id': key, 'authorized_at': time.time(), 'seconds': seconds,
+        contract = {'version': 1, 'context_rendering': 1, 'id': key, 'authorized_at': time.time(), 'seconds': seconds,
                     'deadline': time.time() + seconds, 'repository': str(repo), 'parent': parent,
                     'blockers': blockers, 'previous_verdict': report,
                     'lineage': [*(original.get('lineage', []) if original else []), parent],
@@ -204,6 +204,9 @@ def prepare(db, settings, plan_id, job_id, seconds, *, automatic=None):
                     'parent_correction_budget_unchanged': True}
         if original and 'original_requirements' in original:
             contract['original_requirements'] = deepcopy(original['original_requirements'])
+        else:
+            from .auto_rework import metadata
+            contract['original_requirements'] = metadata(db, plan, None)
         if reservation is not None:
             contract.update(deadline=reservation['deadline'],
                             automatic_reservation=cycle['sha256'], automatic_limits=reservation['limits'],
@@ -260,6 +263,11 @@ def deliver(db, settings, plan_id, job_id, seconds=3600, *, automatic=None):
 
 
 def delivery_request(contract):
+    from .requirements_context import NOTE, Renderer
+    # Existing contracts pin the request used for durable host identity. Keep
+    # their original rendering byte-for-byte, including across version upgrades.
+    rendered = (NOTE + Renderer().json(contract, 'rework contract') if contract.get('context_rendering') == 1
+                else json.dumps(contract, indent=2, ensure_ascii=False, sort_keys=True))
     return (SCOPE + '\nThis invocation explicitly authorizes ONE separately budgeted rework cycle. '
                'Start from the rejected implementation below. Do not redesign the feature. Prefer a test-only '
                'correction when the rejection is for missing tests. Strong Architect and existing Evil debate must '
@@ -269,7 +277,7 @@ def delivery_request(contract):
                'Do not invoke dev rework from inside the host; another cycle requires the user. '
                'Legacy rejection statements are exact originals: concessions and optional caveats in them are NOT '
                'additional blockers. Preserve every earlier acceptance obligation.\n\n'
-               + json.dumps(contract, indent=2, ensure_ascii=False, sort_keys=True))
+               + rendered)
 
 
 def _child_plan(db, contract):
@@ -505,7 +513,18 @@ def job_context(plan):
     return deepcopy(value) if value else None
 
 
-def brief(value):
+def brief(value, *, renderer=None):
+    if renderer is not None or value.get('context_rendering') == 1:
+        from .requirements_context import NOTE, Renderer
+        prefix = NOTE if renderer is None else ''
+        renderer = renderer or Renderer()
+        shown = {k: value[k] for k in ('parent', 'scope', 'original_request', 'blockers', 'previous_verdict',
+                 'original_requirements', 'frozen', 'obligations', 'integration_verify', 'test_cmd') if k in value}
+        return (prefix + renderer.text(SCOPE, 'rework scope')
+                + '\nOriginal user requirements (verbatim):\n'
+                + renderer.text(value.get('original_request', value.get('frozen', {}).get('request', '')),
+                                'rework original user requirements')
+                + '\nRework requirements and rejection context:\n' + renderer.json(shown, 'rework contract'))
     return (SCOPE + '\nParent rejected commit/tree: ' + value['parent']['head'] + ' / ' + value['parent']['tree']
             + '\nOutstanding inherited rejection statements/findings (verbatim):\n'
             + json.dumps(value['blockers'], indent=2, ensure_ascii=False)
@@ -563,7 +582,7 @@ def source_context(job):
     return '\n'.join(out) or '(no text hunk excerpts; inspect the complete diff and relevant snapshot files)'
 
 
-def packet(job):
+def packet(job, *, renderer=None):
     value, snap = job['params']['rework'], job['snapshot']
     from .snapshot import tree_digest
     if (dev._sha(Path(snap['diff_path']).read_bytes()) != snap['diff_sha256']
@@ -579,7 +598,7 @@ def packet(job):
     for run in current.get('runs', []):
         if run.get('integrity') != 'verified' or dev._sha(run['full_log']) != run.get('delivered_sha256'):
             raise dev.DevError('Delta verification evidence integrity failure')
-    return (brief(value) + '\nNew verified commit/tree: ' + snap['head_commit'] + ' / ' + snap['head_tree']
+    return (brief(value, renderer=renderer) + '\nNew verified commit/tree: ' + snap['head_commit'] + ' / ' + snap['head_tree']
             + '\nCurrent engine verification (exact results, logs and revision identities):\n'
             + json.dumps(verification, indent=2, ensure_ascii=False))
 

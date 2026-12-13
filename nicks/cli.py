@@ -1346,6 +1346,7 @@ def build_parser() -> argparse.ArgumentParser:
     from .update import command as update_command
     update = sub.add_parser('update', help='check for or explicitly install the latest stable release')
     update.add_argument('--check', action='store_true', help='only check; never install')
+    update.add_argument('--force', action='store_true', help='refresh version lookup; never bypass installation safety or an active check')
     update.add_argument('--json', action='store_true', help='machine-readable update result')
     update.set_defaults(func=update_command)
 

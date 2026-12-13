@@ -4,7 +4,7 @@
 
 Council of Nicks builds and reviews software with independent AI agents, automated verification, and a three-judge verdict.
 
-Version 0.4.10 adds cached stable-release notifications and an explicit, safe update command. Automatic rework preserves the exact approved clarification and its digest through corrections, resume and subsequent reviews, including exclusions absent from task descriptions.
+Version 0.4.11 removes repeated rework context from implementation and review prompts while retaining every distinct obligation. Approved clarifications reach initial workers and manually authorized rework as well as automatic corrections. Explicit update commands can retry failures immediately, `--force` refreshes the version lookup, and update JSON reflects the installed result.
 
 Run every workflow—guided, unattended delivery, rework, and competing implementations—from Claude Code, Codex CLI or Google Antigravity. Choose any combination of your Claude, ChatGPT/Codex and Google Antigravity subscriptions independently of the host.
 
@@ -82,8 +82,16 @@ nicks config set high-usage-models off   # the default
 Nicks checks for stable releases in the background without installing anything.
 Use `nicks update --check` to check explicitly and `nicks update` to update a clean
 public Git installation. Set `NICKS_NO_UPDATE_CHECK=1` to disable automatic checks.
+Use `nicks update --check --force` for a fresh lookup; active checks and installation
+safety checks still apply. Identical notices appear at most once per 24 hours.
 See [update instructions](docs/UPDATES.md) for cache behavior, JSON output and
 unsupported installations, and the [changelog](CHANGELOG.md) for release notes.
+
+The release includes self-contained offline regressions. Run them from the checkout:
+
+```sh
+NICKS_NO_UPDATE_CHECK=1 python3 -m unittest discover -s tests -p test_release_v0411.py -v
+```
 
 In Claude Code, start with `/nicks dev "Describe the feature"`. In Codex CLI, use the installed `nicks` skill. The underlying CLI is the same:
 

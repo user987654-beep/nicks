@@ -23,7 +23,7 @@ import uuid
 REPOSITORY = 'https://github.com/user987654-beep/nicks.git'
 API = 'https://api.github.com/repos/user987654-beep/nicks/git/matching-refs/tags/v'
 TTL = 86400
-TIMEOUT = 2.0
+TIMEOUT = 10.0
 BACKOFF = 3600
 MAX_RESPONSE = 4 * 1024 * 1024
 INSTRUCTIONS = 'Run `nicks update` to update a clean public Git installation; see docs/UPDATES.md for other installations.'
@@ -134,7 +134,7 @@ def _read():
         value = json.loads(path.read_text())
         if value.get('schema') != 1:
             return {}
-        for field in ('next_check', 'checked_at', 'failures'):
+        for field in ('next_check', 'checked_at', 'failures', 'lease_until'):
             number = value.get(field, 0)
             if not isinstance(number, (int, float)) or not math.isfinite(number) or number < 0:
                 return {}
@@ -160,6 +160,7 @@ def _write(value):
 def _refresh(value):
     value = dict(value)
     value.pop('lease', None)
+    value.pop('lease_until', None)
     try:
         value.update(latest=_bounded_fetch(), checked_at=time.time(), failures=0)
         value['next_check'] = value['checked_at'] + TTL
@@ -189,31 +190,61 @@ def automatic(argv):
     os.environ['_NICKS_UPDATE_CHECKED'] = '1'
     try:
         from . import __version__
-        value = _read()
-        latest = value.get('latest')
         visible = sys.stderr.isatty() or os.environ.get('NICKS_HOST') in ('claude', 'codex', 'antigravity')
-        if latest and visible and '--json' not in argv and version(latest['version']) > version(__version__):
-            print(f"[nicks] Update available: {__version__} → {latest['version']}. Run `nicks update`.", file=sys.stderr)
-        token = None
+        token, notice = None, None
         with _lock(cache_dir() / 'updates.lock') as acquired:
             value = _read()
-            if acquired and time.time() >= value.get('next_check', 0):
-                token = uuid.uuid4().hex
-                # Durable lease also bounds retries when the child cannot start.
-                _write(dict(value, lease=token, next_check=time.time() + BACKOFF))
+            if acquired:
+                now, latest = time.time(), value.get('latest')
+                previous = value.get('notice')
+                previous = previous if isinstance(previous, dict) else {}
+                notified = previous.get('at', 0)
+                if not isinstance(notified, (int, float)) or not math.isfinite(notified):
+                    notified = 0
+                changed = False
+                if (latest and visible and '--json' not in argv
+                        and version(latest['version']) > version(__version__)
+                        and (previous.get('installed') != __version__ or previous.get('available') != latest['version']
+                             or now - notified >= TTL)):
+                    notice = f"[nicks] Update available: {__version__} → {latest['version']}. Run `nicks update`."
+                    value['notice'] = dict(installed=__version__, available=latest['version'], at=now)
+                    changed = True
+                if now >= value.get('next_check', 0):
+                    token = uuid.uuid4().hex
+                    value.update(lease=token, lease_until=now + TIMEOUT + 5, next_check=now + BACKOFF)
+                    changed = True
+                if changed:
+                    _write(value)
         if token:
-            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--refresh', token],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             close_fds=True, start_new_session=True)
+            try:
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--refresh', token],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 close_fds=True, start_new_session=True)
+            except OSError:
+                with _lock(cache_dir() / 'updates.lock') as acquired:
+                    failed = _read()
+                    if acquired and failed.get('lease') == token:
+                        failed.pop('lease'); failed.pop('lease_until', None)
+                        failed['failures'] = max(1, int(failed.get('failures', 0)))
+                        _write(failed)
+        if notice:
+            print(notice, file=sys.stderr)
     except (OSError, ValueError):
         pass
 
 
-def check(installed):
-    """Explicit, bounded check; honor the shared cache and concurrent reservation."""
+def check(installed, *, force=False):
+    """Explicit checks may retry failures, but never duplicate a live checker."""
     with _lock(cache_dir() / 'updates.lock') as acquired:
+        if not acquired:
+            raise UpdateError('Release check already active; retry when it finishes.')
         value = _read()
-        if acquired and time.time() >= value.get('next_check', 0):
+        # A starting detached child has not acquired the lock yet. Old caches
+        # recorded only next_check; infer the same short startup window for them.
+        lease_until = value.get('lease_until', value.get('next_check', 0) - BACKOFF + TIMEOUT + 5)
+        if value.get('lease') and time.time() < lease_until:
+            raise UpdateError('Release check already pending; retry when it finishes.')
+        if force or value.get('failures') or value.get('lease') or time.time() >= value.get('next_check', 0):
             value = _refresh(value)
     latest = value.get('latest')
     if not latest or value.get('failures') or value.get('lease'):
@@ -307,10 +338,13 @@ def install(latest, installed):
 def command(args):
     from . import __version__
     try:
-        result = check(__version__)
+        result = check(__version__, force=getattr(args, 'force', False))
         if not args.check:
             result['installation'] = str(install(result['release'], __version__))
             result['updated'] = result['update_available']
+            result['previous_version'] = __version__
+            result['installed'] = result['available'] if result['updated'] else __version__
+            result['update_available'] = version(result['available']) > version(result['installed'])
         result.pop('release')
     except (OSError, UpdateError) as exc:
         if args.json:

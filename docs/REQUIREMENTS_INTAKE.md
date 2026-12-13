@@ -91,3 +91,18 @@ The adaptation keeps context-first investigation, dependency-aware questions, ex
 precise domain vocabulary and synthesis of agreed behavior. It deliberately omits exhaustive
 interviews, mandatory PRDs/ADRs, issue-tracker publishing and implementation-design questioning.
 No external workflow framework or skills are installed.
+
+## Implementation and rework
+
+The engine validates the approved specification before constructing worker or
+review context. Clarification-only exclusions reach the initial Shorty, automatic
+corrections, and the first manually authorized `dev rework` child and its reviews.
+Subsequent rework inherits the same approved requirements without another intake
+or model call. Invalid or missing originals stop dispatch.
+
+Rendered context uses references for exact repeated text and records, including
+repeated task instructions. Every distinct requirement, exclusion, blocker and
+verification obligation remains present. The approved JSON document is decoded
+only after checking its original SHA-256; original bytes, frozen contracts and
+existing receipts are retained unchanged. New delivery renderings are versioned
+so a pre-existing interrupted delivery keeps its original identity on resume.
