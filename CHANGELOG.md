@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.13
+
+- Compare frozen accepted test IDs with actual integration results. Import and
+  class setup failures cannot silently erase accepted contract tests; uncertain
+  tests remain nonblocking.
+- Require verbatim quotes from original or binding approved requirements,
+  preserving case, whitespace and punctuation, including planned-module imports.
+- Deliver complete mandatory Claude competition packets without the per-file
+  truncation cap. Oversized mandatory context is rejected before inference, with
+  existing material and serialized request limits retained.
+- Compare frozen competition packets and repair patches as exact UTF-8 bytes,
+  allowing CRLF-preserving resume while still detecting actual modifications.
+- Render exact duplicate verification-log tails as compact suffix references
+  when this saves space. Full logs, stored records, hashes and historical
+  rendering remain intact. Publish offline regressions for these paths.
+
 ## 0.4.12
 
 - Deliver one shared Delta requirements context across investigations, challenge,

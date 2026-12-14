@@ -129,3 +129,21 @@ New Delta judicial bindings render requirements once in the shared context; fina
 ballot instructions reference that evidence instead of repeating it. Every distinct
 obligation, blocker, result and original response remains available. Old instruction
 bindings, manifests and delivery receipts are not rewritten during resume.
+
+### Verbatim test evidence and complete competition context
+
+A contract-test quote must be an exact substring of an original or binding
+approved requirement. Case, spaces, tabs, line endings and punctuation are not
+normalized. This also applies when a test imports a module the plan will create.
+Missing accepted contract-test results block integration even when the runner
+finishes after an import or class setup failure. Uncertain tests remain evidence
+and do not become automatic blockers.
+
+Claude competition reviewers receive the complete mandatory `packet.md`, including
+approved requirements, story acceptance and prior responses. It is never cut by
+the optional file excerpt limit. Mandatory packets must fit the existing 240 KB
+material budget and the complete serialized request budget; otherwise the call
+is rejected before inference. Frozen packets retain exact UTF-8/CRLF bytes on
+resume. New review jobs replace an already embedded log-tail suffix with a
+byte-length/SHA256 reference only when smaller; persisted originals and historical
+job renderings remain unchanged.

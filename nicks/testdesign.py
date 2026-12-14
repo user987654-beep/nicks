@@ -326,16 +326,12 @@ def _static(text: str) -> tuple[list[str], list[str]]:
     return [], policy
 
 
-def _norm(s: str) -> str:
-    return " ".join(str(s).split()).lower().strip(" .`'\"")
-
-
 def validate(plan: dict, files: dict, manifest: dict, settings) -> dict:
     """Engine-side validation of proposed tests (never trusts the designer). Per test: accepted (blocking), uncertain
     (run and reported, never a blocker) or rejected (preserved, never run later)."""
     from .requirements_context import binding_texts
-    requirements = [_norm(text) for text in binding_texts(plan)]
-    supported_quote = lambda quote: isinstance(quote, str) and bool(_norm(quote)) and any(_norm(quote) in text for text in requirements)
+    requirements = binding_texts(plan)
+    supported_quote = lambda quote: isinstance(quote, str) and bool(quote.strip()) and any(quote in text for text in requirements)
     entries = {e.get("id"): e for e in (manifest.get("tests") or []) if isinstance(e, dict) and e.get("id")}
     out_files, tests = {}, {}
     runnable = []
@@ -551,7 +547,9 @@ def run_suite(plan: dict, gitdir: Path, head: str, category: str, settings) -> d
         r = run_tests(tree, plan, test_rels, settings.dev_verify_timeout) if test_rels else \
             {"results": {}, "tails": {}, "load_errors": {}, "command": None, "exit_code": 0, "finished": True}
     status = {tid: t["status"] for tid, t in man["tests"].items()}
-    blocking = [tid for tid, o in r["results"].items() if o not in ("ok", "skipped") and status.get(tid) == "accepted"]
+    blocking = [tid for tid, test in man["tests"].items()
+                if test["status"] == "accepted" and test.get("category") == category
+                and r["results"].get(tid) not in ("ok", "skipped")]
     return {"category": category, "head": head, "results": r["results"], "tails": r["tails"],
             "load_errors": r["load_errors"], "command": r["command"], "finished": r.get("finished"),
             "failed_accepted": sorted(blocking),

@@ -136,7 +136,7 @@ def create_job(db, snap: dict, prompt: str, settings: Settings, params: dict, jo
     (d / "prompt.txt").write_text(prompt, encoding="utf-8")
     snap = {**snap, "prompt_sha256": sha256_bytes(prompt.encode("utf-8"))}
     from .policy import snapshot as policy_snapshot
-    db.create_job(job_id, "review", snap["repo"], {**params, "execution_policy": policy_snapshot(settings), "nicks": settings.nicks, "min_nicks": settings.min_nicks},
+    db.create_job(job_id, "review", snap["repo"], {"verification_rendering": 1, **params, "execution_policy": policy_snapshot(settings), "nicks": settings.nicks, "min_nicks": settings.min_nicks},
                   snap, settings.nicks)
     return job_id
 

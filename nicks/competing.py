@@ -229,8 +229,8 @@ def inline_material(dirs, total=INLINE_BYTES, per_file=INLINE_FILE_BYTES):
     included, and its other subdirectories are exported trees. Any other directory is an exported tree or
     worktree. Exported trees contribute their changed files, a file listing, and then unchanged files once
     (verification runs over the whole tree) while the budget lasts. Secret-looking paths are skipped and
-    secret values redacted. Files are bounded; omissions are named (unchanged ones counted) so the reviewer
-    can say what it could not verify.
+    secret values redacted. packet.md is mandatory and never truncated or omitted; an oversized mandatory
+    packet refuses the call. Other files are bounded; omissions are named (unchanged ones counted).
     """
     from .snapshot import is_secret_path, redact
     dirs = list(dict.fromkeys(Path(d) for d in dirs if Path(d).is_dir()))
@@ -279,19 +279,23 @@ def inline_material(dirs, total=INLINE_BYTES, per_file=INLINE_FILE_BYTES):
         parts.append('<<<TREE LISTINGS (files in each exported tree)>>>\n' + '\n'.join(listings) + '\n<<<END TREE LISTINGS>>>')
     skipped = 0
     for label, path, context in ([(*x, False) for x in first + trees + logs] + [(*x, True) for x in unchanged]):
+        mandatory = path.name == 'packet.md' and path.parent in packets
         if context and used + min(path.stat().st_size, per_file) > total:
             skipped += 1              # unchanged context: counted, not listed one by one, never read
             continue
         raw = path.read_bytes()
-        if b'\0' in raw or used + min(len(raw), per_file) > total:
+        take = len(raw) if mandatory else min(len(raw), per_file)
+        if mandatory and (b'\0' in raw or used + take > total):
+            raise ValueError('mandatory competition packet cannot fit the complete inline material budget: ' + label)
+        if b'\0' in raw or used + take > total:
             if context:
                 skipped += 1
             else:
                 omitted.append(label + (' (binary)' if b'\0' in raw else ''))
             continue
-        text = redact(raw[:per_file].decode('utf-8', errors='replace'))[0]
-        used += len(text)
-        cut = f' TRUNCATED to {per_file} of {len(raw)} bytes' if len(raw) > per_file else ''
+        text = redact(raw[:take].decode('utf-8', errors='strict' if mandatory else 'replace'))[0]
+        used += len(text.encode('utf-8'))
+        cut = f' TRUNCATED to {per_file} of {len(raw)} bytes' if take < len(raw) else ''
         parts.append(f'<<<FILE {label}{cut}>>>\n{text}\n<<<END FILE {label}>>>')
     head = ('\n\nINLINED STAGE MATERIAL. You have no file tools: every packet, patch, tree and log path named '
             'above is provided below where it fits: changed files of every exported tree, then unchanged files once '
@@ -319,10 +323,18 @@ class ClaudeCompetitor:
     def run(self, prompt, tree, out, timeout, resume_thread=None, session_store=None, **_):
         from .evil import EvilResult
         from .neutral import ClaudeRunner, NeutralUnavailable
-        text, notes = inline_material(self.material)
+        from .request_context import check, record, RUNNER_RESERVE
         try:
-            res = ClaudeRunner(sandbox=True, sandbox_extra_ro=self.s.sandbox_extra_ro,
-                               sandbox_extra_rw=self.s.sandbox_extra_rw).run(self.model, prompt + text, Path(tree), out, timeout)
+            text, notes = inline_material(self.material)
+            runner = ClaudeRunner(sandbox=True, sandbox_extra_ro=self.s.sandbox_extra_ro,
+                                  sandbox_extra_rw=self.s.sandbox_extra_rw)
+            check(prompt + text, runner.command(self.model), pending_metadata=RUNNER_RESERVE)
+        except ValueError as exc:
+            record(out, 'pre-inference-rejected', error_class='request_error', error=str(exc), dispatched=False)
+            return EvilResult(ok=False, error_class='request_error', error=str(exc),
+                              dispatch_state='pre-inference-rejected')
+        try:
+            res = runner.run(self.model, prompt + text, Path(tree), out, timeout)
         except NeutralUnavailable as exc:
             return EvilResult(ok=False, error_class='auth', error=str(exc), model=None, notes=notes)
         res.notes = list(res.notes) + notes
@@ -462,11 +474,11 @@ def _review_packet(root, name, parent, task, record, responses=(), *, repair=Non
         r = repair['task']['result']
         delta = dev.g(Path(r['gitdir']), None, 'diff', '--binary', repair['baseline'], r['commit'])
         diff = path.parent / 'repair.patch'
-        if diff.exists() and diff.read_text(encoding='utf-8') != delta:
+        if diff.exists() and diff.read_bytes() != delta.encode('utf-8'):
             raise dev.DevError('repair diff changed after freeze')
         if not diff.exists():
             diff.parent.mkdir(parents=True, exist_ok=True)
-            diff.write_text(delta, encoding='utf-8')
+            diff.write_bytes(delta.encode('utf-8'))
         coverage['repair'] = dict(evidence, selected_proposal=selected, diff='repair.patch',
                                  diff_sha256=dev._sha(delta),
                                  snapshot_sha256=tree_digest(root / 'repair-review-tree'))
@@ -489,11 +501,11 @@ def _review_packet(root, name, parent, task, record, responses=(), *, repair=Non
         text += (f"\n<<<NICK {label} BEGIN model={engine_of(record)['model']} sha256={dev._sha(raw)}>>>\n"
                  f'{raw}\n<<<NICK {label} END>>>\n')
     if path.exists():
-        if path.read_text(encoding='utf-8') != text:
+        if path.read_bytes() != text.encode('utf-8'):
             raise dev.DevError('review packet changed after freeze: ' + name)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding='utf-8')
+        path.write_bytes(text.encode('utf-8'))
     return path
 
 

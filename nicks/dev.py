@@ -2320,6 +2320,22 @@ def integrate(db, plan: dict, task_id: str | None = None) -> dict:
     return {"gitdir": str(gitdir), "worktree": str(wt), "base": plan["base_sha"], "head": head, "tasks": chain}
 
 
+def verification_view(evidence):
+    """Lossless rendered log references; persisted verification records stay untouched."""
+    if isinstance(evidence, list):
+        return [verification_view(item) for item in evidence]
+    if not isinstance(evidence, dict):
+        return evidence
+    result = {key: verification_view(value) for key, value in evidence.items()}
+    full, tail = evidence.get('full_log'), evidence.get('output_tail')
+    if isinstance(full, str) and isinstance(tail, str) and tail and full.endswith(tail):
+        reference = (f'[Same exact {len(tail.encode("utf-8"))}-byte UTF-8 suffix of full_log; '
+                     f'SHA256 {_sha(tail)}]')
+        if len(json.dumps(reference).encode()) < len(json.dumps(tail, ensure_ascii=False).encode()):
+            result['output_tail'] = reference
+    return result
+
+
 def review_verification(db, plan: dict, head: str) -> dict:
     """Freeze existing engine records into the job packet, not inaccessible host paths.
 

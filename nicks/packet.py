@@ -103,7 +103,9 @@ def write_packet(db, job_id: str, settings: Settings) -> Path:
         w('Current means the exact reviewed commit; historical failures remain evidence of their own revisions. '
           'Passing checks are not an approval. Missing evidence supplies no verification. '
           'Full logs below are embedded so no access to host log paths is required.\n')
-        w(json.dumps(evidence, indent=2, ensure_ascii=False))
+        from .dev import verification_view
+        w(json.dumps(verification_view(evidence) if params.get('verification_rendering') == 1 else evidence,
+                     indent=2, ensure_ascii=False))
         w('')
 
     w("## Coverage\n")

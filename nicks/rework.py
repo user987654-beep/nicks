@@ -601,7 +601,8 @@ def packet(job, *, renderer=None, include_requirements=True):
     return ((brief(value, renderer=renderer) if include_requirements else '')
             + '\nNew verified commit/tree: ' + snap['head_commit'] + ' / ' + snap['head_tree']
             + '\nCurrent engine verification (exact results, logs and revision identities):\n'
-            + json.dumps(verification, indent=2, ensure_ascii=False))
+            + json.dumps(dev.verification_view(verification) if job['params'].get('verification_rendering') == 1
+                         else verification, indent=2, ensure_ascii=False))
 
 
 def review_brief(contract, frozen):
