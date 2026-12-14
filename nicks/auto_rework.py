@@ -410,8 +410,16 @@ def _resume(db, settings, plan_id, ledger, log):
         else:
             result = dev.verify(gd, folder / ('verify-' + str(time.time_ns())), commands,
                                 rework.limit(c, s.dev_verify_timeout), keep_going=True)
-            runs = [{**r, 'integrity': 'verified', 'full_log': Path(r['log']).read_text(),
-                     'delivered_sha256': r['log_sha256']} for r in result['runs']]
+            runs = []
+            for r in result['runs']:
+                path = Path(r['log'])
+                if not path.is_file() or path.is_symlink():
+                    raise dev.DevError('missing verification log: ' + str(path))
+                raw = path.read_bytes()
+                if dev._sha(raw) != r['log_sha256']:
+                    raise dev.DevError('verification log changed after execution: ' + str(path))
+                runs.append({**r, 'integrity': 'verified', 'full_log': raw.decode('utf-8'),
+                             'delivered_sha256': r['log_sha256']})
             verification = {'reviewed_head': head, 'integration': {
                 'head': head, 'tree': dev.g(gd, None, 'rev-parse', head+'^{tree}').strip(),
                 'passed': result['passed'], 'runs': runs}}

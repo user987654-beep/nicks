@@ -136,8 +136,10 @@ A contract-test quote must be an exact substring of an original or binding
 approved requirement. Case, spaces, tabs, line endings and punctuation are not
 normalized. This also applies when a test imports a module the plan will create.
 Missing accepted contract-test results block integration even when the runner
-finishes after an import or class setup failure. Uncertain tests remain evidence
-and do not become automatic blockers.
+finishes after an import or class setup failure. A class teardown or cleanup
+failure also blocks affected accepted tests whose methods passed. Original
+results and fixture-to-test associations are retained; unrelated classes,
+uncertain-only failures and explicit method skips remain nonblocking.
 
 Claude competition reviewers receive the complete mandatory `packet.md`, including
 approved requirements, story acceptance and prior responses. It is never cut by
@@ -147,3 +149,12 @@ is rejected before inference. Frozen packets retain exact UTF-8/CRLF bytes on
 resume. New review jobs replace an already embedded log-tail suffix with a
 byte-length/SHA256 reference only when smaller; persisted originals and historical
 job renderings remain unchanged.
+
+Partial-task automatic corrections preserve verification logs as exact UTF-8
+bytes, including CRLF and bare CR output. To resume an affected older run, use
+`nicks nickquisition run <parent-job>` as usual. Recovery checks the original log
+against both recorded hashes and verifies that universal-newline conversion
+exactly explains the frozen copy. The delivered view records this recovery while
+the frozen copy, source log, artifact identity and completed work remain intact.
+Missing or modified originals still block recovery. Existing deadlines and
+attempt limits apply; recovery does not repeat completed verification or reviews.

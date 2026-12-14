@@ -582,6 +582,31 @@ def source_context(job):
     return '\n'.join(out) or '(no text hunk excerpts; inspect the complete diff and relevant snapshot files)'
 
 
+def _verification_log(run, contract):
+    """Recover only the old partial-task universal-newline bug, without resealing.
+
+    Frozen job/ledger data and artifact identities stay intact. The original log
+    must prove both the execution-time digest and the precise old read_text view.
+    Correctly frozen (including historical) evidence needs no external log file.
+    """
+    if run.get('integrity') != 'verified':
+        raise dev.DevError('Delta verification evidence integrity failure')
+    if dev._sha(run['full_log']) == run.get('delivered_sha256'):
+        return run
+    if ((contract.get('frozen') or {}).get('task') is not None
+            and run.get('log_sha256') == run.get('delivered_sha256') and run.get('log')):
+        path = Path(run['log'])
+        if path.is_file() and not path.is_symlink():
+            raw = path.read_bytes()
+            if dev._sha(raw) == run['log_sha256']:
+                exact = raw.decode('utf-8')
+                if '\r' in exact and exact.replace('\r\n', '\n').replace('\r', '\n') == run['full_log']:
+                    return {**run, 'full_log': exact, 'log_recovery': {
+                        'reason': 'Original log bytes restored from verified execution log; frozen normalized copy retained.',
+                        'normalized_sha256': dev._sha(run['full_log'])}}
+    raise dev.DevError('Delta verification evidence integrity failure')
+
+
 def packet(job, *, renderer=None, include_requirements=True):
     value, snap = job['params']['rework'], job['snapshot']
     from .snapshot import tree_digest
@@ -595,9 +620,8 @@ def packet(job, *, renderer=None, include_requirements=True):
     if (verification.get('reviewed_head') != snap['head_commit'] or current.get('head') != snap['head_commit']
             or current.get('tree') != snap['head_tree'] or not current.get('passed') or not current.get('runs')):
         raise dev.DevError('Delta Nickquisition requires current verified integration evidence')
-    for run in current.get('runs', []):
-        if run.get('integrity') != 'verified' or dev._sha(run['full_log']) != run.get('delivered_sha256'):
-            raise dev.DevError('Delta verification evidence integrity failure')
+    runs = [_verification_log(run, value) for run in current['runs']]
+    verification = {**verification, 'integration': {**current, 'runs': runs}}
     return ((brief(value, renderer=renderer) if include_requirements else '')
             + '\nNew verified commit/tree: ' + snap['head_commit'] + ' / ' + snap['head_tree']
             + '\nCurrent engine verification (exact results, logs and revision identities):\n'

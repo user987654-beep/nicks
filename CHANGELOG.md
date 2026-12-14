@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.14
+
+- Associate unittest fixture errors with affected frozen accepted test IDs, so
+  passing methods cannot hide class teardown or cleanup failures. Preserve raw
+  results, uncertain-only behavior and explicit method skips.
+- Freeze partial-task automatic rework logs from exact UTF-8 bytes after checking
+  execution-time hashes, preserving LF, CRLF and bare CR output.
+- Recover previously paused newline-normalized evidence only when the original
+  log matches its recorded hashes and exactly explains the normalized copy.
+  Retain frozen records, artifact identities, completed work and review receipts;
+  modified or unavailable original logs remain integrity failures.
+- Publish offline correction regressions. Complete evidence delivery, provider
+  budgets and v0.4.13's lossless log-tail deduplication are unchanged.
+
 ## 0.4.13
 
 - Compare frozen accepted test IDs with actual integration results. Import and

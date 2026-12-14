@@ -547,14 +547,27 @@ def run_suite(plan: dict, gitdir: Path, head: str, category: str, settings) -> d
         r = run_tests(tree, plan, test_rels, settings.dev_verify_timeout) if test_rels else \
             {"results": {}, "tails": {}, "load_errors": {}, "command": None, "exit_code": 0, "finished": True}
     status = {tid: t["status"] for tid, t in man["tests"].items()}
+    # unittest records class/module fixture errors under synthetic IDs, even
+    # when every method already reported success. Retain those original results
+    # and associate the failed fixture with its participating frozen tests.
+    fixture_failures = {}
+    for tid, outcome in r["results"].items():
+        fixture = re.fullmatch(r"(?:setUp|tearDown)(Class|Module) \((.+)\)", tid)
+        if fixture and outcome not in ("ok", "skipped"):
+            prefix = fixture[2] + "."
+            fixture_failures[tid] = sorted(t for t, test in man["tests"].items()
+                if t.startswith(prefix) and test.get("category") == category
+                and test["status"] in ("accepted", "uncertain") and r["results"].get(t) != "skipped")
+    affected = {tid for tids in fixture_failures.values() for tid in tids}
     blocking = [tid for tid, test in man["tests"].items()
                 if test["status"] == "accepted" and test.get("category") == category
-                and r["results"].get(tid) not in ("ok", "skipped")]
+                and (r["results"].get(tid) not in ("ok", "skipped") or tid in affected)]
     return {"category": category, "head": head, "results": r["results"], "tails": r["tails"],
             "load_errors": r["load_errors"], "command": r["command"], "finished": r.get("finished"),
-            "failed_accepted": sorted(blocking),
-            "failed_uncertain": sorted(tid for tid, o in r["results"].items() if o not in ("ok", "skipped")
-                                       and status.get(tid) == "uncertain"),
+            "failed_accepted": sorted(blocking), "fixture_failures": fixture_failures,
+            "failed_uncertain": sorted({tid for tid, o in r["results"].items() if o not in ("ok", "skipped")
+                                        and status.get(tid) == "uncertain"}
+                                       | {tid for tid in affected if status.get(tid) == "uncertain"}),
             "manifest_sha256": _sha((adv_dir(plan) / "frozen" / "manifest.json").read_text(encoding="utf-8")),
             "at": time.time()}
 
