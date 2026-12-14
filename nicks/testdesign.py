@@ -99,29 +99,51 @@ working test expects, and keep `{adv}/manifest.json` consistent with the files. 
 """
 
 RUNNER = r'''
-import importlib.util, json, sys, traceback, unittest
+import importlib.util, json, re, sys, traceback, unittest
 results, load_errors = {}, {}
+fixture_errors = []
 class R(unittest.TextTestResult):
     def addSuccess(self, t): super().addSuccess(t); results.setdefault(t.id(), "ok")
     def addFailure(self, t, e): super().addFailure(t, e); results[t.id()] = "FAIL"; tails[t.id()] = self._exc_info_to_string(e, t)[-1500:]
-    def addError(self, t, e): super().addError(t, e); results[t.id()] = "ERROR"; tails[t.id()] = self._exc_info_to_string(e, t)[-1500:]
+    def addError(self, t, e):
+        super().addError(t, e); results[t.id()] = "ERROR"; tails[t.id()] = self._exc_info_to_string(e, t)[-1500:]
+        fixture = re.fullmatch(r"(?:setUp|tearDown)(?:Class|Module) \((.+)\)", t.id())
+        if fixture:
+            fixture_errors.append({"id": t.id(), "file": path, "trace": tails[t.id()],
+                "tests": [tid for tid in test_ids if tid.startswith(fixture[1] + ".")
+                          and results.get(tid) != "skipped"]})
     def addSkip(self, t, r): super().addSkip(t, r); results[t.id()] = "skipped"
     def addSubTest(self, t, s, e):
         super().addSubTest(t, s, e)
         if e is not None:
             results[t.id()] = "FAIL" if issubclass(e[0], t.failureException) else "ERROR"; tails[t.id()] = self._exc_info_to_string(e, t)[-1500:]
 tails = {}
-suite = unittest.TestSuite()
+def ids(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite): yield from ids(test)
+        else: yield test.id()
+missing = object()
 for path in sys.argv[1:]:
     stem = path.rsplit("/", 1)[-1][:-3]
+    previous = sys.modules.get(stem, missing)
     try:
         spec = importlib.util.spec_from_file_location(stem, path)
-        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-        suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(mod))
+        mod = importlib.util.module_from_spec(spec)
+        # unittest resolves module fixtures through each test class's __module__.
+        sys.modules[stem] = mod
+        spec.loader.exec_module(mod)
+        suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
+        test_ids = list(ids(suite))
+        # A fresh suite/result closes this module's fixtures before another
+        # file with the same stem can replace its registry entry.
+        unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=R).run(suite)
     except BaseException as exc:
         load_errors[path] = {"type": type(exc).__name__, "name": getattr(exc, "name", None), "trace": traceback.format_exc()[-1500:]}
-unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=R).run(suite)
-print("NICKS-ADV-RESULTS: " + json.dumps({"results": results, "tails": tails, "load_errors": load_errors}))
+    finally:
+        if previous is missing: sys.modules.pop(stem, None)
+        else: sys.modules[stem] = previous
+print("NICKS-ADV-RESULTS: " + json.dumps({"results": results, "tails": tails, "load_errors": load_errors,
+                                      "fixture_errors": fixture_errors}))
 '''
 
 
@@ -192,6 +214,21 @@ def run_tests(tree: Path, plan: dict, files: list[str], timeout: float) -> dict:
     data = json.loads(m.group(1)) if m else {"results": {}, "tails": {}, "load_errors": {}}
     data.update(command=cmd, exit_code=rc, output_tail=out[-3000:], finished=bool(m))
     return data
+
+
+def _fixture_failures(result: dict, test_files: dict):
+    """Associate raw fixture errors with test IDs, using file identity when available."""
+    records = result.get("fixture_errors")
+    if records is None:  # Older result records have only synthetic unittest IDs.
+        records = [{"id": tid, "trace": result["tails"].get(tid, ""), "tests": test_files}
+                   for tid, outcome in result["results"].items() if outcome not in ("ok", "skipped")]
+    for record in records:
+        fixture = re.fullmatch(r"(?:setUp|tearDown)(?:Class|Module) \((.+)\)", record["id"])
+        if fixture:
+            affected = [tid for tid in record["tests"] if tid in test_files and tid.startswith(fixture[1] + ".")
+                        and (not record.get("file") or test_files[tid] == record["file"])
+                        and result["results"].get(tid) != "skipped"]
+            yield record["id"], affected, record["trace"]
 
 
 # --------------------------------------------------------------------------- generation
@@ -379,16 +416,30 @@ def validate(plan: dict, files: dict, manifest: dict, settings) -> dict:
             for rel in runnable:
                 out_files[rel]["problems"].append("the test run did not finish in the sandbox (timeout or crash)")
                 out_files[rel]["mechanical"] = True
-    seen = set()
-    for tid, outcome in base_results["results"].items():
-        seen.add(tid)
+    # Fixtures have synthetic unittest IDs, not independent test obligations.
+    # Keep their raw evidence and classify the real methods they affected,
+    # including methods prevented from running by setUpModule/setUpClass.
+    outcomes = {tid: outcome for tid, outcome in base_results["results"].items()
+                if not re.fullmatch(r"(?:setUp|tearDown)(?:Class|Module) \(.+\)", tid)}
+    fixture_files = {tid: event["file"] for event in base_results.get("fixture_errors", []) for tid in event["tests"]}
+    test_files = {}
+    for tid in outcomes.keys() | fixture_files.keys() | entries.keys():
         e = entries.get(tid) or entries.get(tid.split(".", 1)[-1]) or {}
         rel = e.get("file") and (e["file"] if e["file"].startswith(ADV_DIR) else f"{ADV_DIR}/{e['file']}")
-        rel = rel if rel in out_files else next((f for f in out_files if Path(f).stem == tid.split(".")[0]), None)
+        test_files[tid] = rel if rel in out_files else fixture_files.get(tid) or next(
+            (f for f in out_files if Path(f).stem == tid.split(".")[0]), None)
+    tails = dict(base_results["tails"])
+    for _, affected, trace in _fixture_failures(base_results, test_files):
+        for tid in affected:
+            outcomes[tid] = "ERROR"
+            tails[tid] = trace
+    for tid, outcome in outcomes.items():
+        e = entries.get(tid) or entries.get(tid.split(".", 1)[-1]) or {}
+        rel = test_files[tid]
         cat = (rel or "").split("/")[1] if rel and rel.count("/") >= 2 else e.get("category", "?")
         basis = e.get("basis") if e.get("basis") in BASES else "unknown"
         rec = {"file": rel, "category": cat, "basis": basis, "quote": e.get("quote"), "targets": e.get("targets"),
-               "baseline": outcome, "baseline_tail": base_results["tails"].get(tid, "")[-600:]}
+               "baseline": outcome, "baseline_tail": tails.get(tid, "")[-600:]}
         if basis == "existing-behavior" and outcome != "ok":
             rec.update(status="rejected", why="claims existing behaviour but fails on the unmodified repository")
         elif basis == "request" and not supported_quote(e.get('quote')):
@@ -427,6 +478,7 @@ def validate(plan: dict, files: dict, manifest: dict, settings) -> dict:
                                              ("" if ok_quote else "; needs a verbatim request quote or Claude's resolution")}
     counts = {s: sum(1 for r in tests.values() if r["status"] == s) for s in ("accepted", "uncertain", "rejected")}
     return {"files": out_files, "tests": tests, "counts": counts, "baseline_command": base_results.get("command"),
+            "baseline_fixture_errors": base_results.get("fixture_errors", []),
             "at": time.time()}
 
 
@@ -551,13 +603,10 @@ def run_suite(plan: dict, gitdir: Path, head: str, category: str, settings) -> d
     # when every method already reported success. Retain those original results
     # and associate the failed fixture with its participating frozen tests.
     fixture_failures = {}
-    for tid, outcome in r["results"].items():
-        fixture = re.fullmatch(r"(?:setUp|tearDown)(Class|Module) \((.+)\)", tid)
-        if fixture and outcome not in ("ok", "skipped"):
-            prefix = fixture[2] + "."
-            fixture_failures[tid] = sorted(t for t, test in man["tests"].items()
-                if t.startswith(prefix) and test.get("category") == category
-                and test["status"] in ("accepted", "uncertain") and r["results"].get(t) != "skipped")
+    test_files = {tid: test.get("file") for tid, test in man["tests"].items()
+                  if test.get("category") == category and test["status"] in ("accepted", "uncertain")}
+    for tid, affected, _ in _fixture_failures(r, test_files):
+        fixture_failures[tid] = sorted(set(fixture_failures.get(tid, [])) | set(affected))
     affected = {tid for tids in fixture_failures.values() for tid in tids}
     blocking = [tid for tid, test in man["tests"].items()
                 if test["status"] == "accepted" and test.get("category") == category
@@ -565,6 +614,7 @@ def run_suite(plan: dict, gitdir: Path, head: str, category: str, settings) -> d
     return {"category": category, "head": head, "results": r["results"], "tails": r["tails"],
             "load_errors": r["load_errors"], "command": r["command"], "finished": r.get("finished"),
             "failed_accepted": sorted(blocking), "fixture_failures": fixture_failures,
+            "fixture_errors": r.get("fixture_errors", []),
             "failed_uncertain": sorted({tid for tid, o in r["results"].items() if o not in ("ok", "skipped")
                                         and status.get(tid) == "uncertain"}
                                        | {tid for tid in affected if status.get(tid) == "uncertain"}),

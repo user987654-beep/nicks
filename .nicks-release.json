@@ -2,7 +2,7 @@
   "files": {
     "CHANGELOG.md": {
       "mode": "100644",
-      "sha256": "1707777b699fca4ba9f9deda750bbbc918189151236aa4a4b4d04507ae876551"
+      "sha256": "7d45d6b7d6e20287326f48a753fb8977b01d3d0d10e2e7ec54ebd26fe0422c61"
     },
     "NOTICE": {
       "mode": "100644",
@@ -10,7 +10,7 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "9cbc0f119165cbd50d72b7d6d94800743fb9001a092893adf67ea0dafaa20df9"
+      "sha256": "2229eef3783babe245a7932e011134a63eeaa4cd2b6559602ad77e4654656482"
     },
     "bin/nicks": {
       "mode": "100755",
@@ -18,7 +18,7 @@
     },
     "docs/REQUIREMENTS_INTAKE.md": {
       "mode": "100644",
-      "sha256": "b7404fb05c60f56fecd1c00f3d5020f4feb20efa99669887b0514a007a0bbe31"
+      "sha256": "b03505e6b6f5ae1c82bbcce3b6c3a9aa572af3e1b72b7f432a582ac9b9c631e5"
     },
     "docs/UPDATES.md": {
       "mode": "100644",
@@ -58,7 +58,7 @@
     },
     "nicks/__init__.py": {
       "mode": "100644",
-      "sha256": "2358cc17081c32f7d67e3e34fb07f86dfe58c26b3cfb85c605797f374978a5d3"
+      "sha256": "9f732220213a5eb85fb42f7537bbf76e812d3bc6abe17b4961d333a517ba9eaa"
     },
     "nicks/__main__.py": {
       "mode": "100644",
@@ -282,7 +282,7 @@
     },
     "nicks/testdesign.py": {
       "mode": "100644",
-      "sha256": "6c0f3f77272c752e0c4e8f133a1645b97f83df47b0a12ee6a88bdc1f89e93c87"
+      "sha256": "5c91cc5c8f1aec656b45e61def9f5baad3ec106b24719d50a77d8797082b9462"
     },
     "nicks/update.py": {
       "mode": "100644",
@@ -298,7 +298,7 @@
     },
     "pyproject.toml": {
       "mode": "100644",
-      "sha256": "d7d2a9f187e41ca490df5cfbf86a13be908354cadf7ff8681c32a4e87f31d25d"
+      "sha256": "f1d1ac31ea4edd2114a2f92395f074996f05ab99251ccceef3b60577b2b8b70c"
     },
     "skill/antigravity-nicks/SKILL.md": {
       "mode": "100644",
@@ -343,8 +343,12 @@
     "tests/test_release_v0414.py": {
       "mode": "100644",
       "sha256": "2aed7cb35848496ae4c6ff8d72d55ef3601a390c922753edad5f9e427e8753a2"
+    },
+    "tests/test_release_v0415.py": {
+      "mode": "100644",
+      "sha256": "d71039c9c9e1a424bcc95a4db6781894d45133db11984c56e913eaea7c5cd184"
     }
   },
   "schema": 1,
-  "version": "v0.4.14"
+  "version": "v0.4.15"
 }

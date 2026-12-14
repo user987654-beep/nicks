@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.15
+
+- Register dynamically loaded test modules in `sys.modules` before executing
+  their code, so unittest runs `setUpModule`, `tearDownModule` and module cleanups.
+  Run each file's suite before restoring the previous registry entry, including
+  when loading fails. Equal filenames in different directories stay isolated.
+- Preserve existing test IDs, raw failure records and fixture-to-test attribution.
+  Module teardown and cleanup failures block affected accepted contract tests;
+  uncertain-only failures and explicit method skips retain their treatment.
+- Attribute baseline fixture errors to real test IDs during admission and freeze,
+  including methods blocked by setup. Keep file-specific raw fixture evidence so
+  equal synthetic error IDs cannot overwrite or misattribute failures.
+- Publish regressions comparing actual callback execution with ordinary unittest,
+  including the real SQLite-backed integration gate and verification sandbox.
+  Existing verification records are retained; rerun integration verification to
+  exercise previously omitted module fixtures. v0.4.14 recovery and log-tail
+  deduplication are unchanged.
+
 ## 0.4.14
 
 - Associate unittest fixture errors with affected frozen accepted test IDs, so

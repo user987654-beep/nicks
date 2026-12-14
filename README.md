@@ -4,7 +4,7 @@
 
 Council of Nicks builds and reviews software with independent AI agents, automated verification, and a three-judge verdict.
 
-Version 0.4.14 blocks false integration success after accepted-test fixture failures and preserves exact verification-log bytes in partial-task rework. Affected paused runs can recover from their verified original logs while retaining completed work and lossless log-tail references.
+Version 0.4.15 restores unittest module setup, teardown and cleanup execution in generated contract tests. A failing module fixture now blocks its affected accepted tests while uncertain-only failures remain nonblocking. Exact-log recovery and lossless log-tail references are retained.
 
 Run every workflow—guided, unattended delivery, rework, and competing implementations—from Claude Code, Codex CLI or Google Antigravity. Choose any combination of your Claude, ChatGPT/Codex and Google Antigravity subscriptions independently of the host.
 
@@ -87,7 +87,8 @@ safety checks still apply. Identical notices appear at most once per 24 hours.
 See [update instructions](docs/UPDATES.md) for cache behavior, JSON output and
 unsupported installations, and the [changelog](CHANGELOG.md) for release notes.
 
-The release includes self-contained offline regressions. Run them from the checkout:
+The release includes self-contained offline regressions. The v0.4.15 suite also
+exercises the installed bubblewrap verification jail. Run them from the checkout:
 
 ```sh
 NICKS_NO_UPDATE_CHECK=1 python3 -m unittest discover -s tests -p 'test_release_v041*.py' -v

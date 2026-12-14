@@ -141,6 +141,18 @@ failure also blocks affected accepted tests whose methods passed. Original
 results and fixture-to-test associations are retained; unrelated classes,
 uncertain-only failures and explicit method skips remain nonblocking.
 
+Generated test modules are registered under their existing module names before
+execution, so unittest can find and run module setup, teardown and cleanups.
+Each file's suite finishes before the previous module registry entry is restored;
+equal filenames in different directories cannot replace each other's fixtures.
+Module fixture errors retain their original result IDs and tracebacks and are
+associated with the affected accepted or uncertain tests using file identity.
+Admission also attributes fixture errors to real test IDs, including methods
+prevented from running by setup, so those tests survive freezing. A failed module load
+does not leave a partially initialized replacement in the module registry.
+Historical verification records are not rewritten; repeat integration
+verification to exercise module fixtures omitted by earlier versions.
+
 Claude competition reviewers receive the complete mandatory `packet.md`, including
 approved requirements, story acceptance and prior responses. It is never cut by
 the optional file excerpt limit. Mandatory packets must fit the existing 240 KB
