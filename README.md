@@ -4,7 +4,7 @@
 
 Council of Nicks builds and reviews software with independent AI agents, automated verification, and a three-judge verdict.
 
-Version 0.4.15 restores unittest module setup, teardown and cleanup execution in generated contract tests. A failing module fixture now blocks its affected accepted tests while uncertain-only failures remain nonblocking. Exact-log recovery and lossless log-tail references are retained.
+Version 0.4.16 makes interrupted design debates resumable without repeating completed work. A resumed Evil Nick call continues with its original request and retry feedback, and reuses completed context calls. An interrupted tool-less context call is retried once. Rereading a context page is allowed, within a limit. Headless Claude runs long debate commands as background tasks and waits for them to finish. Debates interrupted under v0.4.15 resume from their saved evidence.
 
 Run every workflow—guided, unattended delivery, rework, and competing implementations—from Claude Code, Codex CLI or Google Antigravity. Choose any combination of your Claude, ChatGPT/Codex and Google Antigravity subscriptions independently of the host.
 

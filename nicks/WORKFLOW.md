@@ -61,8 +61,10 @@ For a single unattended native invocation, first complete intake or supply `--ap
 the installed skill in one fresh eligible strong Architect host session, Codex CLI, Claude Code or Google Antigravity
 (drawn at random among the eligible ones unless `NICKS_HOST` names a preference; the only authorized one otherwise),
 using the existing private-home/private-tmp sandbox and ordinary engine commands below. Claude and Antigravity hosts
-are headless with file and shell tools only; run each command in the foreground and wait for it to finish (Claude:
-600000 ms Bash timeout). Settings and all host/child evidence are retained under the printed `HOST`/`ENGINE_STATE` paths.
+are headless with file and shell tools only (Claude Code also has its background-task tools); run Council commands one
+at a time and wait for each to finish. A Claude host runs bounded commands in the foreground (600000 ms Bash timeout)
+and the design-debate commands as monitored background tasks (see *Long debate commands* in 3d). Settings and all
+host/child evidence are retained under the printed `HOST`/`ENGINE_STATE` paths.
 It does not merge user branches. A real final REJECT is a completed judicial outcome; a missing stage or ballot
 is incomplete. The host cannot change the engine or source repository; implementation uses existing Council worker worktrees.
 Delivery journals must be on durable storage: the default `~/.local/state/nicks` or a durable `NICKS_HOME`/
@@ -408,15 +410,28 @@ them out of the workers' jails; do not undo that by hand.
 applies.
 1. **Register.** Register the plan with `nicks dev plan --debate ...`. You are now **Architect Nick**: you own the
    plan, and you alone revise it. This is a planning role, separate from your later Good Nick vote.
-2. **Start.** Run `nicks dev debate <plan> start` (foreground, 600000 ms timeout). The orchestrator:
+2. **Start.** Run `nicks dev debate <plan> start` (a long debate command; see below). The orchestrator:
    - preflights the plan;
    - opens one persistent Codex session for **Evil Nick** and prints its first move.
 
    Each side has 100 chips. Spent chips are gone: there are no rewards, refunds or scores. A claim costs 2–20 chips,
    staked by expected impact. Chips only decide how much debate an issue gets, never whether it is true.
+
+   **Long debate commands.** `start`, `turn` and `resume` run Evil Nick's reply. One Evil Nick call can take up to
+   15 minutes, and protocol retries can add more, so these commands do not fit a 10-minute foreground call. Run them
+   one at a time and wait for each to finish before the next state-changing command:
+   - **Claude Code:** use the Bash tool with `run_in_background: true` and send the output to a log file. Give the
+     task the timeout from the launch instructions; interactively, omit `timeout`, because a background task is
+     stopped when its timeout runs out. Wait for the completion notification. Do not poll with `sleep`, and do not
+     end the turn while the task runs. To watch progress, use Monitor with a command that exits when the task ends.
+     At a deadline, stop the task with TaskStop.
+   - **Codex and Antigravity:** run the command and wait for it with the command status tool.
+
+   A debate that was interrupted or killed continues with `resume`. Completed Evil Nick context calls and replies
+   are reused, never repeated.
 3. **Each turn.** Write a message: your free-form argument, ending with exactly one ```` ```nicks-action ```` block.
-   Then run `nicks dev debate <plan> turn --file <message.md>`. The orchestrator validates it, applies it, runs Evil
-   Nick's reply and prints it.
+   Then run `nicks dev debate <plan> turn --file <message.md>` (a long debate command). The orchestrator validates it,
+   applies it, runs Evil Nick's reply and prints it.
    - **Verify before you answer.** Read the code. Check premises in the jail with
      `nicks dev debate <plan> probe --file <cmd.sh>`; never run repository code on the host.
    - **FOLD** when the concern is right. A FOLD accepts the *concern*, not the proposed solution: the solution is
@@ -453,7 +468,9 @@ applies.
    - **BUDGET_EXHAUSTED**, **DESIGN_BLOCKED** or **UNRESOLVED:** stop. Report both positions and the unresolved claims, and ask the
      user. Run `nicks dev debate <plan> escalate --decision proceed|stop --reason "<the user's words>"` only on the
      user's explicit instruction.
-   - **INTERRUPTED** (Evil Nick failed): run `nicks dev debate <plan> resume`.
+   - **INTERRUPTED** (Evil Nick failed or the command was stopped): run `nicks dev debate <plan> resume` (a long
+     debate command). It continues the interrupted call with its original request; time spent waiting for the
+     resume is not charged to the debate's time budget.
 
 Workers receive only the agreed plan, never the transcript (`<plan>/debate/transcript.md`).
 

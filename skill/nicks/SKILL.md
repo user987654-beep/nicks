@@ -31,7 +31,10 @@ The engine owns the configured automatic task-correction allowance; never start 
 yourself or treat workflow completion as judicial approval. For one ready
 story use `dev compete PLAN TASK` (Codex Luna if authorized, otherwise Claude Haiku). `deliver`, `rework` and
 `compete` outlast a foreground Bash call: run them with `run_in_background` (or ask the user to run them with
-`! nicks ...`) and report the printed `HOST`/`ENGINE_STATE` and JSON result. If you are yourself a delivery
+`! nicks ...`) and report the printed `HOST`/`ENGINE_STATE` and JSON result. The design-debate commands
+`dev debate PLAN start|turn|resume` also outlast it: run them in the background, without a `timeout` parameter, because
+a background task is stopped when its timeout runs out. Wait for the completion notification before the next plan
+command. If you are yourself a delivery
 host (`NICKS_DELIVERY_HOST=1`), never call `deliver` or `rework`.
 
 Large Nickquisition jobs use bounded original-evidence delivery on both hosts. Use `nickquisition run` to resume acknowledged delivery and existing ballots. `nickquisition scale`

@@ -257,16 +257,25 @@ def codex_usage(path: Path, complete: bool = True) -> dict:
 
 
 def claude_usage(path: Path, complete: bool = True) -> dict:
-    """Claude Code's final ``result`` event (Anthropic semantics: input_tokens excludes cache reads and cache
-    creation; output_tokens includes thinking). Without a result event (killed, crashed) nothing is known."""
+    """Claude Code's ``result`` events (Anthropic semantics: input_tokens excludes cache reads and cache
+    creation; output_tokens includes thinking). Each result's usage covers its own turn: a session re-invoked by a
+    background-task notification emits one per turn, and they are summed. Without a result event (killed,
+    crashed) nothing is known."""
     u = _empty("claude.result")
-    result = None
-    for ev in _events(path):
-        if ev.get("type") == "result":
-            result = ev
-    usage = (result or {}).get("usage")
-    if not isinstance(usage, dict):
+    usages = [ev["usage"] for ev in _events(path) if ev.get("type") == "result" and isinstance(ev.get("usage"), dict)]
+    if not usages:
         return u
+    if len(usages) == 1:
+        usage = usages[0]
+    else:
+        usage = {}
+        for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+            vals = [_int(x.get(k)) for x in usages]
+            usage[k] = None if all(v is None for v in vals) else sum(v or 0 for v in vals)
+        thinking = [_int((x.get("output_tokens_details") or {}).get("thinking_tokens"))
+                    for x in usages if isinstance(x.get("output_tokens_details"), dict)]
+        if thinking:
+            usage["output_tokens_details"] = {"thinking_tokens": sum(v or 0 for v in thinking)}
     raw = _numeric({k: v for k, v in usage.items() if k != "iterations"})
     base, out = _int(usage.get("input_tokens")), _int(usage.get("output_tokens"))
     if not base and not out:

@@ -506,14 +506,52 @@ class RoleRunner:
         with telemetry.labels(db=self.db, role=self.role):
             return self._run(*args, **kwargs)
 
+    TOOLLESS_PREFIX = ("You have no tools. Use the supplied repository context; submit any reproducible evidence "
+                       "through the existing protocol.\n")
+
+    def toolless_request(self, prompt, *, resume_thread=None, session_store=None, out_dir=None, evidence_only=False,
+                         toolless_context="", standalone_prompt=None, transcript_name="conversation.txt"):
+        """The exact request a tool-less engine (Claude, Antigravity) receives for a session call: this role's
+        retained transcript followed by the call's prompt. None when the call keeps no session transcript."""
+        from pathlib import Path
+        if not (resume_thread or session_store):
+            return None
+        store = Path(session_store) if session_store else Path(out_dir)
+        history = store / transcript_name
+        owner = store / (transcript_name + ".thread")    # the session this transcript continues
+        prior = (history.read_text() if resume_thread and history.exists()
+                 and (not owner.exists() or owner.read_text() == resume_thread) else "")
+        if prior == "" and resume_thread and standalone_prompt is not None:
+            cprompt = standalone_prompt              # no transcript to continue: self-contained form
+        else:
+            cprompt = prompt + toolless_context
+        if not evidence_only:
+            cprompt = self.TOOLLESS_PREFIX + cprompt
+        return prior + '\n' + cprompt
+
+    @staticmethod
+    def _keep_previous(path, content):
+        """Write ``content`` to ``path``; a different earlier version is kept beside it (never overwritten)."""
+        if path.exists() and (path.read_text(encoding="utf-8") != content or not content):
+            n = 1
+            while path.with_name(f"{path.stem}.prev-{n}{path.suffix}").exists():
+                n += 1
+            path.rename(path.with_name(f"{path.stem}.prev-{n}{path.suffix}"))
+        path.write_text(content, encoding="utf-8")
+
     def _run(self, prompt, snapshot, out_dir, timeout, resume_thread=None, session_store=None, evidence_only=False,
-             toolless_context="", standalone_prompt=None, transcript_name="conversation.txt"):
+             toolless_context="", standalone_prompt=None, transcript_name="conversation.txt", resume_invocation=False):
         """``toolless_context``: material a tool-using engine reads from its workspace but a tool-less engine needs
         inline (appended only for tool-less engines). ``standalone_prompt``: a complete self-contained prompt for a
         tool-less engine asked to resume a session whose transcript it does not hold (e.g. after an engine
         fallback), so it never receives an update that refers to context it never saw. ``transcript_name``: the
         tool-less transcript file in the session store, so independent sessions (e.g. debate re-attack epochs)
-        never continue each other's transcript."""
+        never continue each other's transcript.
+
+        ``resume_invocation``: ``out_dir`` holds an interrupted call of the same invocation. Its last attempted
+        (provider, model) is tried first, each attempt keeps its directory, and a tool-less attempt sends exactly the
+        request it recorded before dispatch (the transcript it saw, not one a later completion extended), so the
+        relay's journaled context calls are reused instead of repeated."""
         import json
         import shutil
         import time
@@ -530,7 +568,22 @@ class RoleRunner:
                          + "".join("; " + n for n in role_model_notes(self.s, self.role)))
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+        self._keep_previous(out_dir / "prompt.txt", prompt)
+        if (out_dir / "selection.json").exists():         # an interrupted earlier run's record is kept
+            self._keep_previous(out_dir / "selection.json", "")
+        # Each attempt directory's (provider, model), recorded before dispatch (the runners create the directories).
+        journal = out_dir / "attempts.json"
+        try:
+            identities = json.loads(journal.read_text())
+        except (OSError, ValueError):
+            identities = {}
+        recorded = {}                     # (provider, model) -> attempt directory of this invocation
+        if resume_invocation:
+            for name, ident in identities.items():
+                recorded[(ident.get("provider"), ident.get("model"))] = out_dir / name
+            if recorded:
+                resumed = list(recorded)[-1]
+                specs.sort(key=lambda x: x != resumed)
         for i, (provider, model) in enumerate(specs):
             # Recheck provider health after a quota/auth failure; do not hammer its other models.
             if provider in blocked_providers:
@@ -541,7 +594,22 @@ class RoleRunner:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            attempt = out_dir / ("attempt-" + str(i + 1))
+            attempt = recorded.get((provider, model))
+            if attempt is None:
+                # The historical index-based name (v0.4.15 directories carry no identity record), unless another
+                # identity already recorded it: then the next free directory, so attempts never share one.
+                attempt = out_dir / ("attempt-" + str(i + 1))
+                ident = identities.get(attempt.name)
+                if ident is not None and (ident.get("provider"), ident.get("model")) != (provider, model):
+                    n = 1
+                    while (out_dir / ("attempt-" + str(n))).exists() or ("attempt-" + str(n)) in identities:
+                        n += 1
+                    attempt = out_dir / ("attempt-" + str(n))
+            if attempt.name not in identities:
+                identities[attempt.name] = {"provider": provider, "model": model}
+                tmp = journal.with_name(journal.name + ".tmp")
+                tmp.write_text(json.dumps(identities))
+                tmp.replace(journal)
             kw = dict(sandbox=self.s.sandbox, sandbox_extra_ro=self.s.sandbox_extra_ro,
                       sandbox_extra_rw=self.s.sandbox_extra_rw)
             try:
@@ -557,24 +625,24 @@ class RoleRunner:
                                          error=f"write-capable {PROVIDER_NAMES[provider]} sessions lack a kernel "
                                                "credential boundary")
                         break
-                    prior = None
-                    if resume_thread or session_store:
-                        store = Path(session_store) if session_store else out_dir
-                        history = store / transcript_name
-                        owner = store / (transcript_name + ".thread")    # the session this transcript continues
-                        prior = (history.read_text() if resume_thread and history.exists()
-                                 and (not owner.exists() or owner.read_text() == resume_thread) else "")
-                    if prior == "" and resume_thread and standalone_prompt is not None:
-                        cprompt = standalone_prompt              # no transcript to continue: self-contained form
-                    else:
-                        cprompt = prompt + toolless_context
-                    if not evidence_only:
-                        cprompt = "You have no tools. Use the supplied repository context; submit any reproducible evidence through the existing protocol.\n" + cprompt
                     if resume_thread or session_store:
                         # Claude and Antigravity are tool-less: retain only this role's transcript in its private store.
+                        store = Path(session_store) if session_store else out_dir
+                        history = store / transcript_name
+                        owner = store / (transcript_name + ".thread")
                         store.mkdir(parents=True, exist_ok=True)
                         from .request_context import relay, sizes, INLINE
-                        request = prior + '\n' + cprompt
+                        saved = out_dir / (attempt.name + "-request.txt")
+                        if resume_invocation and saved.exists():
+                            request = saved.read_text(encoding="utf-8")      # exactly what was dispatched
+                        else:
+                            request = self.toolless_request(
+                                prompt, resume_thread=resume_thread, session_store=session_store, out_dir=out_dir,
+                                evidence_only=evidence_only, toolless_context=toolless_context,
+                                standalone_prompt=standalone_prompt, transcript_name=transcript_name)
+                            tmp = saved.with_name(saved.name + ".tmp")
+                            tmp.write_text(request, encoding="utf-8")
+                            tmp.replace(saved)
                         if provider == "google":
                             from .antigravity import AgyRunner
                             from .subscription import toolless_run
@@ -586,10 +654,12 @@ class RoleRunner:
                             else:
                                 res = runner.run(model, request, snapshot, attempt, remaining)
                         if res.ok:
-                            history.write_text(prior + "\n" + cprompt + "\n" + (attempt / "response.txt").read_text())
+                            history.write_text(request + "\n" + (attempt / "response.txt").read_text())
                             owner.write_text(res.thread_id or resume_thread or "")
                             # Actual CLI session identity is retained; history belongs only to this role.
                     else:
+                        cprompt = (prompt + toolless_context if evidence_only
+                                   else self.TOOLLESS_PREFIX + prompt + toolless_context)
                         # Claude and Antigravity are tool-less. Supply bounded repository context in the prompt,
                         # using only the engine's already sanitized snapshot.
                         from .patchworker import source_context, SCHEMA, apply_proposal

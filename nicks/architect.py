@@ -138,8 +138,38 @@ def deliver(db, settings, repo, request, max_seconds=None, experiment_note=None,
 
 
 # Built-in Claude Code tools for an unattended Claude host. No web, MCP, subagents or skills: the host operates
-# the Council through `nicks` and reads/writes notes; the bubblewrap jail is the write boundary.
-CLAUDE_HOST_TOOLS = 'Bash,Read,Write,Edit,Glob,Grep'
+# the Council through `nicks` and reads/writes notes; the bubblewrap jail is the write boundary. Monitor and TaskStop
+# are Claude Code's monitored background execution: a debate command runs as a background Bash task, the host is
+# re-invoked when it completes (or watches it with Monitor), and stops it with TaskStop on its deadline.
+CLAUDE_HOST_TOOLS = 'Bash,Read,Write,Edit,Glob,Grep,Monitor,TaskStop'
+CLAUDE_MONITORING_TOOLS = ('Bash', 'Monitor', 'TaskStop')
+# One Evil Nick call may take dev_debate_turn_timeout (900 s) and a debate command can include protocol retries, so
+# debate start/turn/resume exceed the 600 s a foreground Bash call allows. A background Bash task is still killed at
+# its own timeout (measured: Claude Code stops it "after reaching its background time limit"), so the host's Bash cap
+# is raised to the delivery budget and the instructions give that timeout to the background task.
+CLAUDE_FOREGROUND_MS = 600_000
+
+
+def claude_background_ms(seconds: float) -> int:
+    """Bash timeout for a background debate command: the whole delivery budget (never below the foreground cap)."""
+    return max(CLAUDE_FOREGROUND_MS, int(seconds * 1000))
+
+
+def claude_host_rules(background_ms: int) -> str:
+    """The headless Claude host's command instructions (debate commands: monitored background execution)."""
+    return ('You run headless in Claude Code with no user to answer questions. Run ordinary Council commands in the '
+            f'foreground with a Bash timeout of {CLAUDE_FOREGROUND_MS} ms; they are bounded to fit that limit, and when '
+            'dev execute pauses on its time budget, call it again. The design-debate commands `nicks dev debate <plan> '
+            'start`, `turn` and `resume` are NOT bounded to 10 minutes (one Evil Nick call can take 15 minutes, plus '
+            'protocol retries): run each of them with the Bash tool\'s run_in_background set to true and timeout '
+            f'{background_ms}, redirecting its output to a log file under the host directory (for example '
+            '`nicks dev debate <plan> resume > <log> 2>&1; echo "exit=$?" >> <log>`). Then wait for the background '
+            'task\'s completion notification before doing anything else with the plan: do not poll it with sleep, do '
+            'not end your turn while it runs, and never start another state-changing Council command until it has '
+            'finished. To check progress while waiting, use Monitor with a command that exits when the task finishes '
+            '(timeout_ms at most 1800000; re-arm it on expiry). If the absolute deadline approaches or you must stop, '
+            'stop the task with TaskStop, then report the debate as interrupted (`resume` continues it). Read the log '
+            'when the task has completed. ')
 
 
 # CLIs that can host delivery (Architect Nick in `nicks dev deliver`).
@@ -336,13 +366,43 @@ def agy_host_usage(events: Path, home: Path, model: str, transcript_copy: Path, 
             'policy_violations': violations, 'usage': agy.usage_of(results), 'conversation': conversation}
 
 
+def verify_claude_monitoring(events: Path, stop, launch: dict, wait: float = 120.0) -> None:
+    """Check the headless Claude host's init event: the session must actually expose Claude Code's monitored
+    background execution (Bash, Monitor, TaskStop) that its debate instructions rely on. Otherwise stop the host at
+    once (recorded as ``host_capability_error``) instead of letting a debate command be killed mid-call."""
+    import time
+    from .neutral import parse_claude_stream
+    end = time.monotonic() + wait
+    while not stop.is_set() and time.monotonic() < end:
+        init = parse_claude_stream(events)['init'] if events.exists() else {}
+        if init:
+            tools = init.get('tools') or []
+            missing = [t for t in CLAUDE_MONITORING_TOOLS if t not in tools]
+            launch['host_tools'] = tools
+            if missing:
+                launch['host_capability_error'] = (
+                    f"headless Claude Code (version {init.get('claude_code_version', '?')}) does not provide "
+                    f"{', '.join(missing)}, required to run design-debate commands as monitored background tasks; "
+                    'update Claude Code')
+                stop.set()
+            return
+        stop.wait(0.2)
+
+
 def claude_host_usage(events: Path) -> dict:
     """Actual models, tokens and billing evidence from a Claude host's stream-json transcript."""
     from .billing import model_allowed
     from .neutral import parse_claude_stream
-    parsed = parse_claude_stream(events) if events.exists() else {'init': {}, 'result': {}, 'overage': False}
+    parsed = (parse_claude_stream(events) if events.exists()
+              else {'init': {}, 'result': {}, 'results': [], 'overage': False})
     init, result = parsed['init'], parsed['result']
-    usage = result.get('usage') or {}
+    # A host re-invoked by background-task notifications emits one result per turn: `usage` is per turn (summed),
+    # `modelUsage` is cumulative (last), and the final result decides success.
+    usage = {}
+    for r in parsed.get('results') or ([result] if result else []):
+        for k, v in (r.get('usage') or {}).items():
+            if isinstance(v, (int, float)):
+                usage[k] = usage.get(k, 0) + v
     models = list((result.get('modelUsage') or {}).keys()) or ([init['model']] if init.get('model') else [])
     violations = []
     if init.get('apiKeySource') not in (None, 'none'):
@@ -354,7 +414,8 @@ def claude_host_usage(events: Path) -> dict:
     return {'models': models, 'session_id': init.get('session_id'), 'tools': init.get('tools'),
             'mcp_servers': init.get('mcp_servers'),
             'tokens_in': int(usage.get('input_tokens') or 0) + int(usage.get('cache_read_input_tokens') or 0),
-            'tokens_out': int(usage.get('output_tokens') or 0), 'turns': result.get('num_turns'),
+            'tokens_out': int(usage.get('output_tokens') or 0),
+            'turns': sum(int(r.get('num_turns') or 0) for r in parsed.get('results') or []) or result.get('num_turns'),
             'is_error': bool(result.get('is_error')) or (bool(result) and result.get('subtype') != 'success'),
             'extra_usage': bool(parsed['overage']), 'billing_violations': violations}
 
@@ -436,15 +497,16 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
         (out / 'feature-spec.json').write_bytes(specification(feature_spec, request).encode('utf-8'))
         save(out / 'intake.json', feature_spec)
         env['NICKS_APPROVED_SPEC'] = str(out / 'feature-spec.json')
+    background_ms = claude_background_ms(seconds)
     if host == 'claude':
-        # Council commands are bounded for a 10-minute shell call (dev_execute_seconds); Claude Code's
-        # default Bash timeout is 2 minutes. No self-update inside the jail.
-        env.update(BASH_DEFAULT_TIMEOUT_MS='600000', BASH_MAX_TIMEOUT_MS='600000', DISABLE_AUTOUPDATER='1')
+        # Ordinary Council commands are bounded for a 10-minute shell call (dev_execute_seconds); Claude Code's
+        # default Bash timeout is 2 minutes. Debate commands run as background tasks up to the delivery budget.
+        # No self-update inside the jail.
+        env.update(BASH_DEFAULT_TIMEOUT_MS=str(CLAUDE_FOREGROUND_MS), BASH_MAX_TIMEOUT_MS=str(background_ms),
+                   DISABLE_AUTOUPDATER='1')
     deadline = time.time() + seconds
     host_rules = {'codex': '',
-                  'claude': 'You run headless in Claude Code with no user to answer questions. Run every command in the '
-                            'foreground (never in the background) with a Bash timeout of 600000 ms. Council commands '
-                            'are bounded to fit that limit; when dev execute pauses on its time budget, call it again. ',
+                  'claude': claude_host_rules(background_ms),
                   'antigravity': 'You run headless in Google Antigravity with no user to answer questions. Your tools '
                                  'are the shell and files only. Run every Council command and wait for it to finish '
                                  'before the next one (Council commands take up to about ten minutes; when one is '
@@ -533,10 +595,19 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
         from . import telemetry
         from .nq_live import Watcher                   # the Nickquisition in this terminal as soon as it rules
         watcher = Watcher(journal / 'nicks.db', out / 'nickquisition-terminal.json').start()
+        stop = capability_check = None
+        if host == 'claude':
+            stop = threading.Event()
+            capability_check = threading.Thread(target=verify_claude_monitoring,
+                                                args=(out / 'events.jsonl', stop, launch), daemon=True)
+            capability_check.start()
         with telemetry.labels(db=db, job_kind='delivery', phase='delivery', role='architect'), \
                 telemetry.invocation(host, PROVIDER_OF[host], model, out) as inv:
             rc, timed_out, interrupted, _ = run_supervised(cmd, work, env, stdin, out / 'events.jsonl',
-                    out / 'stderr.log', max(0, deadline-time.time()), None, processes, process_lock)
+                    out / 'stderr.log', max(0, deadline-time.time()), stop, processes, process_lock)
+            if capability_check is not None:
+                stop.set()                              # ends the check if the host exited before its init event
+                capability_check.join(5)
             launch.update(exit_code=rc, timed_out=timed_out, interrupted=interrupted,
                           seconds=time.time()-launch['started_at'])
             if host == 'codex':
@@ -551,7 +622,8 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
                 usage = claude_host_usage(out / 'events.jsonl')
                 launch.update(actual_model=','.join(usage['models']) or None, host_error=usage['is_error'],
                               billing_violations=usage['billing_violations'], extra_usage=usage['extra_usage'])
-                host_failed = rc != 0 or usage['is_error'] or bool(usage['billing_violations'])
+                host_failed = (rc != 0 or usage['is_error'] or bool(usage['billing_violations'])
+                               or bool(launch.get('host_capability_error')))
             inv.finish(ok=not host_failed, error_class='host-error' if host_failed else None,
                        model_actual=launch.get('actual_model'))
         watcher.stop()
@@ -606,6 +678,8 @@ def _deliver(db, settings, repo, request, max_seconds, out, identity, experiment
         if usage['extra_usage']:
             notes.append("billed to the subscription's EXTRA USAGE credits (Claude Code reported isUsingOverage=true)")
         notes += usage['billing_violations']
+        if launch.get('host_capability_error'):
+            notes.append(launch['host_capability_error'])
     result = {'host': str(out), 'host_cli': host, 'engine_state': str(journal), 'complete_workflow': False,
               'launch': launch, 'credential_notes': notes, 'usage': usage}
     if (journal / 'nicks.db').exists():

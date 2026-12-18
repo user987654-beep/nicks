@@ -149,13 +149,97 @@ def prepare(prompt, out):
     return request, root
 
 
+# Read phase of the relay (bounded rereads). A page may be requested again; only a run of requests that brings no
+# page not yet retrieved in this phase is bounded. The count is derived from the journaled calls, so it survives a
+# restart: A -> A -> finish and A -> B -> A -> finish work; endless repetition stops with ``context_no_progress``.
+MAX_STALLED_READS = 3
+# An interrupted tool-less context call (started, never completed) is re-dispatched at most this many times; each
+# interrupted attempt is preserved beside it with its dispatch journal.
+MAX_CALL_RECOVERIES = 1
+# v0.4.15 read-phase wording. Completed v0.4.15 calls were requested with it, so their request identities are
+# accepted on resume (and an interrupted one is re-dispatched with its original wording); new calls use READ_RULE.
+LEGACY_READ_RULE = '(zero-based; each collection/page may be requested once). '
+READ_RULE = (f'(zero-based). You may request a page again when you need it, but after {MAX_STALLED_READS} '
+             'consecutive requests that bring no page you have not yet retrieved in this phase, delivery stops '
+             'without a response. ')
+SCRATCH_DIRS = ('workdir', 'sandbox-home')   # a leaf runner's private scratch (may hold a login copy): never kept
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _call_seconds(dest, record=None):
+    """Seconds a journaled context call consumed. v0.4.15 records carry no duration: use the file times."""
+    if record is not None and isinstance(record.get('elapsed'), (int, float)):
+        return float(record['elapsed'])
+    try:
+        begin = (dest / 'started.json').stat().st_mtime
+        if (dest / 'complete.json').exists():
+            end = (dest / 'complete.json').stat().st_mtime
+        else:
+            end = max([begin] + [f.stat().st_mtime for f in dest.iterdir() if f.is_file()])
+        return max(0.0, end - begin)
+    except OSError:
+        return 0.0
+
+
+def _dispatch_state(directory):
+    """The last dispatch-journal state of an interrupted attempt ('uncertain' when it never got further)."""
+    try:
+        lines = (directory / 'dispatch.jsonl').read_text().splitlines()
+        return json.loads(lines[-1]).get('state', 'uncertain') if lines else 'unreserved'
+    except (OSError, ValueError):
+        return 'uncertain'
+
+
+def _preserve_interrupted(dest, request_sha256):
+    """Move an interrupted attempt's evidence into ``interrupted-<n>/`` and journal it (fsync) before re-dispatch.
+    Returns the seconds it had consumed (counted against the delivery budget)."""
+    import shutil
+    n = len(list(dest.glob('interrupted-*'))) + 1
+    keep = dest / f'interrupted-{n}'
+    keep.mkdir()
+    spent = _call_seconds(dest)
+    moved = []
+    for item in sorted(dest.iterdir()):
+        if item.name in ('started.json', 'recovery.jsonl') or item.name.startswith('interrupted-'):
+            continue
+        if item.name in SCRATCH_DIRS and item.is_dir():
+            shutil.rmtree(item, ignore_errors=True)
+            continue
+        item.rename(keep / item.name)
+        moved.append(item.name)
+    entry = dict(version=1, at=time.time(), preserved=keep.name, files=moved, request_sha256=request_sha256,
+                 dispatch_state=_dispatch_state(keep), usage='unknown', seconds=round(spent, 3))
+    with (dest / 'recovery.jsonl').open('ab') as stream:
+        stream.write((json.dumps(entry, sort_keys=True) + '\n').encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+    _fsync_dir(keep)
+    _fsync_dir(dest)
+    return spent
+
+
 def relay(prompt, out, invoke, timeout):
     """Tool-less context access with a fixed-size envelope and private note archive.
 
     Every original page is delivered. Notes are retained verbatim, indexed and
-    retrievable, never accumulated inline or silently shortened. A pending call
-    cannot be replayed after a crash. This is context transport, not a retry or a
-    change to the worker's implementation budget.
+    retrievable, never accumulated inline or silently shortened. This is context
+    transport, not a retry or a change to the worker's implementation budget.
+
+    Resume: a call with a completion record is reused without inference when its request is identical (drift is an
+    error). A call that was started but never completed is re-dispatched with its exact original request at most
+    MAX_CALL_RECOVERIES times, its interrupted attempt preserved and journaled. Time consumed by journaled calls is
+    charged against ``timeout``, so a resume never renews the delivery budget.
     """
     from .evil import EvilResult
     from .evidence_bundle import read_page
@@ -164,46 +248,71 @@ def relay(prompt, out, invoke, timeout):
     root, manifest, identity = bundle(prompt, out, relay_page_bytes())
     pages = manifest['documents'][0]['pages']
     store = Path(out) / 'context-calls'
-    deadline = time.monotonic() + timeout
+    began = time.monotonic()
+    spent = 0.0                         # seconds consumed by journaled calls from earlier runs
     notes, calls, state = [], 0, ''
     failed_invocation = False
     last = EvilResult(ok=False, error_class='deadline', error='context delivery deadline exhausted')
 
-    def call(request):
-        nonlocal calls, last, failed_invocation
-        request += '\nPrivate working state from the previous call (verbatim):\n' + state
-        check(request, pending_metadata=RUNNER_RESERVE)
+    def remaining():
+        return timeout - spent - (time.monotonic() - began)
+
+    def call(request, legacy=None):
+        """One context call. ``legacy`` is the v0.4.15 wording of the same request: a journaled call made with it
+        is reused (or, if interrupted, re-dispatched) under that identity."""
+        nonlocal calls, last, failed_invocation, spent
+        tail = '\nPrivate working state from the previous call (verbatim):\n' + state
+        variants = [request + tail] + ([legacy + tail] if legacy is not None else [])
         dest = store / f'{calls:06d}'
         calls += 1
         if (dest / 'started.json').exists():
-            if not (dest / 'complete.json').exists():
-                raise ValueError('context dispatch outcome uncertain; original call retained, no replay')
-            rec = json.loads((dest / 'complete.json').read_bytes())
-            if rec['request_sha256'] != hashlib.sha256(request.encode()).hexdigest():
+            started = json.loads((dest / 'started.json').read_bytes())['request_sha256']
+            chosen = next((v for v in variants if _sha(v) == started), None)
+            if chosen is None:
                 raise ValueError('context request changed on resume')
-            last = EvilResult(**rec['result'])
+            check(chosen, pending_metadata=RUNNER_RESERVE)
+            if (dest / 'complete.json').exists():
+                rec = json.loads((dest / 'complete.json').read_bytes())
+                if rec['request_sha256'] != started:
+                    raise ValueError('context request changed on resume')
+                spent += _call_seconds(dest, rec)
+                last = EvilResult(**rec['result'])
+            else:
+                if len(list(dest.glob('interrupted-*'))) >= MAX_CALL_RECOVERIES:
+                    raise ValueError('context call interrupted again after its bounded recovery; original attempts '
+                                     'retained, no further replay')
+                if remaining() - _call_seconds(dest) <= 0:      # nothing moved: a later resume may still recover it
+                    raise ValueError('context delivery deadline exhausted')
+                spent += _preserve_interrupted(dest, started)
+                dispatch(dest, chosen)
         else:
+            chosen = variants[0]
+            check(chosen, pending_metadata=RUNNER_RESERVE)
             if (dest / 'dispatch.jsonl').exists():
                 raise ValueError('context dispatch journal exists without reservation; no replay')
-            if time.monotonic() >= deadline:
+            if remaining() <= 0:
                 raise ValueError('context delivery deadline exhausted')
-            save(dest / 'started.json', {'request_sha256': hashlib.sha256(request.encode()).hexdigest()})
+            save(dest / 'started.json', {'request_sha256': _sha(chosen)})
             with (dest / 'started.json').open('rb') as stream:
                 os.fsync(stream.fileno())
-            fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            last = invoke(request, dest, deadline - time.monotonic())
-            from dataclasses import asdict
-            save(dest / 'complete.json', dict(request_sha256=hashlib.sha256(request.encode()).hexdigest(),
-                                               result=asdict(last)))
+            _fsync_dir(dest)
+            dispatch(dest, chosen)
         if not last.ok:
             failed_invocation = True
             raise ValueError(f'{last.error_class}: {last.error}')
-        text = (dest / 'response.txt').read_text()
-        objects = _json_objects(text)
+        return _json_objects((dest / 'response.txt').read_text())
+
+    def dispatch(dest, request):
+        nonlocal last
+        if remaining() <= 0:
+            raise ValueError('context delivery deadline exhausted')
+        t0 = time.monotonic()
+        last = invoke(request, dest, remaining())
+        from dataclasses import asdict
+        save(dest / 'complete.json', dict(request_sha256=_sha(request), result=asdict(last),
+                                           elapsed=round(time.monotonic() - t0, 3)))
+
+    def one(objects):
         if len(objects) != 1:
             raise ValueError('context response must contain exactly one control object')
         return objects[0]
@@ -228,11 +337,11 @@ def relay(prompt, out, invoke, timeout):
              f'Original manifest SHA256: {identity}. ')
     try:
         for i, pid in enumerate(pages):
-            value = call(intro + f'Required original page {i} of {len(pages)}, SHA256 {pid}:\n'
-                         + read_page(root, manifest, pid)
-                         + '\nReturn only {"notes":"your findings and requirements for this page",'
-                         '"state":"updated cumulative working state"}. '
-                         'Do not implement or submit a proposal yet.')
+            value = one(call(intro + f'Required original page {i} of {len(pages)}, SHA256 {pid}:\n'
+                             + read_page(root, manifest, pid)
+                             + '\nReturn only {"notes":"your findings and requirements for this page",'
+                             '"state":"updated cumulative working state"}. '
+                             'Do not implement or submit a proposal yet.'))
             if set(value) not in ({'notes'}, {'notes', 'state'}) or not isinstance(value['notes'], str):
                 raise ValueError('missing private context notes')
             notes.append(dict(label=f'Private notes for original page {i} ({pid})', data=value['notes'].encode()))
@@ -250,36 +359,64 @@ def relay(prompt, out, invoke, timeout):
         collections = {'original': (root, manifest, pages),
                        'notes': (note_root, note_manifest, [p for d in note_manifest['documents'] for p in d['pages']]),
                        'index': (idx_root, idx_manifest, idx_manifest['documents'][0]['pages'])}
-        instructions = (intro + f'All {len(pages)} original pages delivered. Private notes manifest SHA256: {note_hash}. '
-                        + 'Collection page counts: ' + json.dumps({k: len(v[2]) for k, v in collections.items()})
-                        + '. Retrieve any original, index or private note page with '
-                        '{"read":{"collection":"notes","page":0},"state":"updated cumulative working state"} '
-                        '(zero-based; each collection/page may be requested once). '
-                        'When sufficiently informed, return {"response":"the complete response required by the original task"}. '
-                        'Read your private notes before completing. No other model receives them.\n')
-        request = instructions
-        requested = set()
+
+        def instructions(rule):
+            return (intro + f'All {len(pages)} original pages delivered. Private notes manifest SHA256: {note_hash}. '
+                    + 'Collection page counts: ' + json.dumps({k: len(v[2]) for k, v in collections.items()})
+                    + '. Retrieve any original, index or private note page with '
+                    '{"read":{"collection":"notes","page":0},"state":"updated cumulative working state"} '
+                    + rule +
+                    'When sufficiently informed, return {"response":"the complete response required by the original task"}. '
+                    'Read your private notes before completing. No other model receives them.\n')
+        request, legacy = instructions(READ_RULE), instructions(LEGACY_READ_RULE)
+        retrieved_pages = set()        # (collection, page) delivered in this phase
+        stalled = 0                    # consecutive requests that brought no page not yet retrieved here
         retrieved = ''
         while True:
-            value = call(request)
-            if set(value) == {'response'} and isinstance(value['response'], str):
-                (Path(out) / 'response.txt').write_text(value['response'])
-                return last
-            read = value.get('read', {})
-            if not isinstance(read, dict):
-                raise ValueError('invalid context evidence request')
-            collection, page = read.get('collection'), read.get('page')
-            if (set(value) not in ({'read'}, {'read', 'state'}) or not isinstance(collection, str)
-                    or collection not in collections or type(page) is not int
-                    or not 0 <= page < len(collections[collection][2])):
-                raise ValueError('invalid context evidence request')
-            if (collection, page) in requested:
-                raise ValueError('repeated context evidence page request')
-            requested.add((collection, page))
+            objects = call(request, legacy)
+            problem, value = None, None
+            if len(objects) != 1:
+                problem = 'your reply must contain exactly one control object'
+            else:
+                value = objects[0]
+                if set(value) == {'response'} and isinstance(value['response'], str):
+                    (Path(out) / 'response.txt').write_text(value['response'])
+                    return last
+                read = value.get('read', {})
+                collection = read.get('collection') if isinstance(read, dict) else None
+                page = read.get('page') if isinstance(read, dict) else None
+                if (set(value) not in ({'read'}, {'read', 'state'}) or not isinstance(collection, str)
+                        or collection not in collections or type(page) is not int
+                        or not 0 <= page < len(collections[collection][2])):
+                    problem = 'invalid context evidence request'
+            if problem is None and (collection, page) not in retrieved_pages:
+                stalled = 0
+                retrieved_pages.add((collection, page))
+            else:
+                stalled += 1
+            if stalled >= MAX_STALLED_READS:
+                (Path(out) / 'response.txt').write_text('')
+                what = problem or f'reread of {collection} page {page}'
+                return EvilResult(ok=False, error_class='context_no_progress',
+                                  error=f'context retrieval stopped after {stalled} consecutive requests without a new '
+                                        f'page (last: {what}); completed context calls retained',
+                                  model=last.model, dispatch_state=last.dispatch_state)
+            if problem is not None:
+                # Recoverable: the delivered pages and notes stand; the next call names the problem.
+                notice = (f'The orchestrator did not deliver your previous request: {problem}. Requests left without '
+                          f'a new page before delivery stops: {MAX_STALLED_READS - stalled - 1}.\n')
+                request, legacy = instructions(READ_RULE) + notice, None
+                continue
             remember(value, retrieved=retrieved)
             loc, m, ids = collections[collection]
             retrieved = read_page(loc, m, ids[page])
-            request = instructions + f'Collection {collection}, page {page}, SHA256 {ids[page]}:\n' + retrieved
+            page_text = f'Collection {collection}, page {page}, SHA256 {ids[page]}:\n' + retrieved
+            reread = ('' if stalled == 0 else
+                      f'(Reread; requests left without a new page before delivery stops: '
+                      f'{MAX_STALLED_READS - stalled - 1}.)\n')
+            request = instructions(READ_RULE) + reread + page_text
+            # v0.4.15 sent exactly this for a first retrieval (it had no rereads).
+            legacy = None if stalled else instructions(LEGACY_READ_RULE) + page_text
     except ValueError as exc:
         (Path(out) / 'response.txt').write_text('')
         if failed_invocation:
@@ -289,3 +426,4 @@ def relay(prompt, out, invoke, timeout):
             return last
         return EvilResult(ok=False, error_class='context_delivery', error=str(exc), model=last.model,
                           dispatch_state=last.dispatch_state)
+

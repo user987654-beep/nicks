@@ -403,6 +403,12 @@ def replay(log: Log) -> tuple[dict | None, list[dict]]:
     return state, evs
 
 
+def active_seconds(evs: list[dict]) -> float:
+    """Time the debate has run: wall time between its records, except the idle time that ends at a ``resumed``
+    record (an interrupted or killed debate waiting for `resume`). A resume never renews the budget."""
+    return sum(max(0.0, b["at"] - a["at"]) for a, b in zip(evs, evs[1:]) if b["kind"] != "resumed")
+
+
 # =========================================================================== orchestration
 
 def debate_dir(plan: dict) -> Path:
@@ -892,15 +898,6 @@ class Debate:
         self._sync_plan(state, evs)
         return state
 
-    def _budget(self, state: dict, evs: list[dict]) -> dict | None:
-        start = evs[0]
-        calls = sum(1 for e in evs if e["kind"] == "evil_call")
-        if calls >= start["data"]["max_evil_calls"]:
-            return terminal(state, f"inference budget ({start['data']['max_evil_calls']} Evil Nick calls) used", "inference")
-        if time.time() - start["at"] > start["data"]["max_seconds"]:
-            return terminal(state, f"wall-clock budget ({start['data']['max_seconds']:.0f}s) used", "time")
-        return None
-
     def _sources(self, manifest: str) -> tuple[str, str]:
         """(section for a tool-using Evil, inline section for a tool-less engine). A tool-using Evil reads the same
         base-commit files in its workspace, so only their paths are sent; nothing is omitted for either engine."""
@@ -1045,54 +1042,250 @@ class Debate:
                                        record="\n\n".join(record), sources=listed,
                                        state=state_text(state, "evil")), _inline_sources(sources)
 
+    PROTOCOL_ATTEMPTS = 3
+
+    @staticmethod
+    def _thread(evs: list[dict], epoch: int) -> str | None:
+        return next((e["data"]["thread_id"] for e in reversed(evs)
+                     if e["kind"] == "evil_call" and e["data"]["ok"] and e["data"].get("thread_id")
+                     and e["data"].get("epoch", 0) == epoch), None)
+
+    @staticmethod
+    def _retry_state(evs: list[dict]) -> tuple[str | None, int]:
+        """(retry feedback, protocol attempts used) for Evil Nick's pending move, derived from the log so that it
+        survives a restart: the last rejection since the last accepted turn, and how many replies were rejected. A
+        provider failure consumes no protocol attempt; a protocol-limit interruption starts a fresh allowance."""
+        error, used = None, 0
+        for e in evs:
+            if e["kind"] in ("start", "turn") or (e["kind"] == "interrupted" and (
+                    e["data"].get("protocol_limit") or str(e["data"].get("reason", "")).startswith(
+                        "Evil Nick broke the protocol"))):
+                error, used = None, 0
+            elif e["kind"] == "rejected_turn" and e["actor"] == "evil":
+                error, used = e["data"]["reason"], used + 1
+        return error, used
+
+    @staticmethod
+    def _active_invocation(evs: list[dict]) -> dict | None:
+        """The Evil Nick invocation recorded before dispatch that never recorded its result (interrupted)."""
+        for e in reversed(evs):
+            if e["kind"] == "evil_call":
+                return None
+            if e["kind"] == "evil_invocation":
+                return e
+        return None
+
+    @staticmethod
+    def _unapplied_result(evs: list[dict]) -> dict | None:
+        """A successful Evil Nick call whose reply was neither applied nor rejected (interrupted in between)."""
+        for e in reversed(evs):
+            if e["kind"] in ("turn", "rejected_turn", "interrupted", "evil_invocation", "end"):
+                return None
+            if e["kind"] == "evil_call":
+                return e if e["data"]["ok"] else None
+        return None
+
+    LEGACY_RECOVERABLE = ("context request changed on resume", "context dispatch outcome uncertain",
+                          "repeated context evidence page request")
+
+    def _legacy_dir(self, evs: list[dict], name: str, request: str | None) -> tuple[str, str, str] | None:
+        """A v0.4.15 call directory (no invocation record) that holds the relayed evidence of exactly ``request``:
+        the interrupted call itself, or the directory a v0.4.15 resume reused and recorded as failed. Its completed
+        context calls are then reused instead of repeated. Returns (directory, attempt, the model that served the
+        attempt's completed context calls); an attempt without completed calls, or with a failed one, is not
+        adopted."""
+        if request is None:
+            return None
+        from .evidence_bundle import manifest_hash
+        artifact = hashlib.sha256(request.encode("utf-8")).hexdigest()
+        recorded = {e["data"]["dir"] for e in evs if e["kind"] == "evil_invocation"}
+        last_turn = max((i for i, e in enumerate(evs) if e["kind"] == "turn"), default=0)
+        # Only failures v0.4.16 recovers: an interruption, a v0.4.15 resume refused, or a page reread. A directory that
+        # failed with a completed provider or reply error would replay that failure, so it is not adopted.
+        dirs = [e["data"].get("dir") for e in evs[last_turn:] if e["kind"] == "evil_call" and not e["data"]["ok"]
+                and any(m in (e["data"].get("error") or "") for m in self.LEGACY_RECOVERABLE)]
+        for d in [x for x in dirs if x] + [name]:
+            if d in recorded:
+                continue
+            attempts = [a for a in (self.root / "evil" / d).glob("attempt-*") if a.name[8:].isdigit()]
+            for attempt in sorted(attempts, key=lambda a: -int(a.name[8:])):         # the latest attempt first
+                bundle = attempt / "request-evidence" / artifact
+                first = attempt / "context-calls" / "000000" / "prompt.txt"
+                try:
+                    identity = manifest_hash(json.loads((bundle / "manifest.json").read_text()))
+                    if f"Original manifest SHA256: {identity}. " not in first.read_text(encoding="utf-8"):
+                        continue
+                    results = [json.loads(c.read_text())["result"]
+                               for c in sorted((attempt / "context-calls").glob("*/complete.json"))]
+                except (OSError, ValueError, KeyError):
+                    continue
+                # A completed failure (e.g. quota before a fallback) would be replayed: such an attempt is not adopted.
+                if results and all(isinstance(r, dict) and r.get("ok") is True for r in results) and results[0].get("model"):
+                    return d, attempt.name, results[0]["model"]
+        return None
+
+    @staticmethod
+    def _adopt_attempts(out: Path, attempt: str, model: str) -> None:
+        """Record the identities of an adopted v0.4.15 directory's attempts before dispatch (it has none): the
+        matched attempt is the relay's Antigravity model, resumed first; any other attempt is unknown, so no other
+        provider or model is ever dispatched into it."""
+        journal = out / "attempts.json"
+        if journal.exists():
+            return
+        ids = {a.name: {"provider": None, "model": None, "legacy_v0415": True}
+               for a in sorted(out.glob("attempt-*")) if a.is_dir() and a.name != attempt}
+        ids[attempt] = {"provider": "google", "model": model, "legacy_v0415": True}
+        tmp = journal.with_name(journal.name + ".tmp")
+        tmp.write_text(json.dumps(ids))
+        tmp.replace(journal)
+
+    def _new_invocation(self, state: dict, evs: list[dict], epoch: int, thread: str | None, error: str | None,
+                        attempt: int) -> dict:
+        """Build Evil Nick's request and record it (fsync, hash-chained) BEFORE dispatch: retry feedback, the exact
+        prompts, the session identity, the effective tool-less request and the call budget. A resume dispatches
+        this record, never a re-derived prompt."""
+        prompt, supplement, standalone = self._evil_request(state, evs, thread is None, error)
+        transcript = "conversation.txt" if epoch == 0 else f"conversation-epoch-{epoch}.txt"
+        k = sum(1 for e in evs if e["kind"] == "evil_call") + 1
+        name = f"call-{k:03d}"
+        effective = None
+        runner = self.runner()
+        if hasattr(runner, "toolless_request"):
+            effective = runner.toolless_request(prompt, resume_thread=thread, session_store=self.root / "codex-sessions",
+                                                toolless_context=supplement, standalone_prompt=standalone,
+                                                transcript_name=transcript)
+        adopted = self._legacy_dir(evs, name, effective)
+        legacy = adopted[0] if adopted else None
+        if legacy is None:
+            # A new invocation never shares a directory: one left by a v0.4.15 call killed before its event, or by
+            # an earlier skip, is kept as it is, and this invocation uses the next free directory.
+            while (self.root / "evil" / name).exists():
+                k += 1
+                name = f"call-{k:03d}"
+        name = legacy or name
+        out = self.root / "evil" / name
+        out.mkdir(parents=True, exist_ok=True)
+        if adopted:
+            self._adopt_attempts(out, adopted[1], adopted[2])
+        n = 1
+        while (out / ("invocation.json" if n == 1 else f"invocation-{n}.json")).exists():
+            n += 1
+        path = out / ("invocation.json" if n == 1 else f"invocation-{n}.json")
+        record = {"version": 1, "dir": name, "attempt": attempt, "error": error, "thread": thread, "epoch": epoch,
+                  "prompt": prompt, "supplement": supplement, "standalone": standalone, "transcript_name": transcript,
+                  "toolless_request_sha256": (hashlib.sha256(effective.encode("utf-8")).hexdigest()
+                                              if effective is not None else None),
+                  "timeout": self.s.dev_debate_turn_timeout, "legacy_v0415": bool(legacy)}
+        tmp = path.with_name(path.name + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False))
+            f.flush()
+            __import__("os").fsync(f.fileno())
+        tmp.replace(path)
+        return self.events.append("evil_invocation", "evil", {
+            "dir": name, "attempt": attempt, "epoch": epoch, "thread": thread, "retry": error is not None,
+            "legacy_v0415": bool(legacy), "files": [file_ref(self.root, path)]})
+
+    def _dispatch(self, inv: dict, resuming: bool):
+        """Run (or, after an interruption, continue) one recorded invocation. A result saved before the
+        interruption is returned without inference."""
+        from dataclasses import asdict
+        from .evil import EvilResult
+        d = inv["data"]
+        rec = json.loads((self.root / d["files"][0]["path"]).read_text(encoding="utf-8"))
+        out = self.root / "evil" / d["dir"]
+        saved = out / "evil-result.json"
+        if saved.exists():
+            r = json.loads(saved.read_text(encoding="utf-8"))
+            if r.get("invocation") == inv["n"]:
+                return EvilResult(**r["result"]), r["seconds"], out
+        kw = {"resume_invocation": True} if resuming or rec.get("legacy_v0415") else {}
+        t0 = time.time()
+        res = self.runner().run(rec["prompt"], self.root / "workspace", out, rec["timeout"],
+                                resume_thread=rec["thread"], session_store=self.root / "codex-sessions",
+                                toolless_context=rec["supplement"], standalone_prompt=rec["standalone"],
+                                transcript_name=rec["transcript_name"], **kw)
+        seconds = time.time() - t0
+        tmp = saved.with_name(saved.name + ".tmp")
+        tmp.write_text(json.dumps({"invocation": inv["n"], "result": asdict(res), "seconds": seconds}),
+                       encoding="utf-8")
+        tmp.replace(saved)
+        return res, seconds, out
+
+    def _apply_evil(self, call_ev: dict) -> tuple[dict | None, str | None]:
+        """Submit a completed Evil Nick reply exactly once: (new state, None) when applied, (None, error) when the
+        protocol rejected it."""
+        source = f"evil/{call_ev['data']['dir']}/response.txt"
+        state, evs = self.state()
+        if any(e["kind"] == "turn" and e["data"].get("source") == source and e["n"] > call_ev["n"] for e in evs):
+            return state, None                       # already applied: never twice
+        text = (self.root / source).read_text(encoding="utf-8")
+        try:
+            return self.submit("evil", text, source=source), None
+        except DebateError as exc:
+            return None, str(exc)
+
+    def _protocol_limit(self, error: str | None) -> dict:
+        self.events.append("interrupted", None, {"reason": f"Evil Nick broke the protocol "
+                                                           f"{self.PROTOCOL_ATTEMPTS} times: {error}",
+                                                 "protocol_limit": True})
+        state, evs = self.state()
+        self._sync_plan(state, evs)
+        return state
+
     def evil_turn(self) -> dict:
-        """Run Evil Nick until it makes one valid move (at most 2 protocol retries), or record an interruption."""
+        """Run Evil Nick until it makes one valid move (at most 2 protocol retries), or record an interruption.
+        Resumable at any point: an interrupted invocation continues from its record, a completed reply is applied
+        once, and retry feedback and protocol attempts are derived from the log."""
         state, evs = self.state()
         epoch = state["reattacks"]                 # a revision re-attack cycle is a FRESH, independent session
-        thread = next((e["data"]["thread_id"] for e in reversed(evs)
-                       if e["kind"] == "evil_call" and e["data"]["ok"] and e["data"].get("thread_id")
-                       and e["data"].get("epoch", 0) == epoch), None)
-        error = None
-        for attempt in range(3):
-            if (b := self._budget(state, evs)):
-                state = self._end(state, b)
-                return state
-            fresh = thread is None
-            prompt, supplement, standalone = self._evil_request(state, evs, fresh, error)
-            k = sum(1 for e in evs if e["kind"] == "evil_call") + 1
-            out = self.root / "evil" / f"call-{k:03d}"
-            t0 = time.time()
-            res = self.runner().run(prompt, self.root / "workspace", out, self.s.dev_debate_turn_timeout,
-                                    resume_thread=thread, session_store=self.root / "codex-sessions",
-                                    toolless_context=supplement, standalone_prompt=standalone,
-                                    transcript_name=("conversation.txt" if epoch == 0
-                                                     else f"conversation-epoch-{epoch}.txt"))
-            if not res.ok and thread and res.error_class in ("runtime", "transient", "empty"):   # e.g. session lost
+        if (done := self._unapplied_result(evs)) is not None:
+            new, err = self._apply_evil(done)
+            if err is None:
+                return new
+            state, evs = self.state()
+        error, used = self._retry_state(evs)
+        inv = self._active_invocation(evs)
+        thread = inv["data"]["thread"] if inv else self._thread(evs, epoch)
+        resuming = inv is not None
+        while used < self.PROTOCOL_ATTEMPTS:
+            if inv is None:
+                if (b := self._budget(state, evs)):
+                    return self._end(state, b)
+                inv = self._new_invocation(state, evs, epoch, thread, error, used)
+            res, seconds, out = self._dispatch(inv, resuming)
+            asked = inv["data"]["thread"]
+            inv, resuming = None, False
+            if not res.ok and asked and res.error_class in ("runtime", "transient", "empty"):   # e.g. session lost
                 self.log(f"debate: resuming Evil Nick's session failed ({res.error_class}); starting a new session "
                          "with the full record")
-                self.events.append("evil_call", "evil", self._call(res, out, time.time() - t0, True, epoch))
+                self.events.append("evil_call", "evil", self._call(res, out, seconds, True, epoch))
                 state, evs = self.state()
                 thread = None
                 continue
-            self.events.append("evil_call", "evil", self._call(res, out, time.time() - t0, bool(thread), epoch))
-            state, evs = self.state()
+            call_ev = self.events.append("evil_call", "evil", self._call(res, out, seconds, bool(asked), epoch))
             if not res.ok:
                 self.events.append("interrupted", None, {"reason": f"Evil Nick failed: {res.error_class}: "
                                                                    f"{(res.error or '')[:300]}"})
                 state, evs = self.state()
                 self._sync_plan(state, evs)
                 return state
-            thread = res.thread_id or thread
-            text = (out / "response.txt").read_text(encoding="utf-8")
-            try:
-                return self.submit("evil", text, source=f"evil/call-{k:03d}/response.txt")
-            except DebateError as exc:
-                error = str(exc)
-                state, evs = self.state()
-        self.events.append("interrupted", None, {"reason": f"Evil Nick broke the protocol 3 times: {error}"})
-        state, evs = self.state()
-        self._sync_plan(state, evs)
-        return state
+            thread = res.thread_id or asked
+            new, err = self._apply_evil(call_ev)
+            if err is None:
+                return new
+            state, evs = self.state()
+            error, used = self._retry_state(evs)
+        return self._protocol_limit(error)
+
+    def _budget(self, state: dict, evs: list[dict]) -> dict | None:
+        start = evs[0]
+        calls = sum(1 for e in evs if e["kind"] == "evil_call")
+        if calls >= start["data"]["max_evil_calls"]:
+            return terminal(state, f"inference budget ({start['data']['max_evil_calls']} Evil Nick calls) used", "inference")
+        if active_seconds(evs) > start["data"]["max_seconds"]:
+            return terminal(state, f"wall-clock budget ({start['data']['max_seconds']:.0f}s) used", "time")
+        return None
 
     @staticmethod
     def _call(res, out: Path, seconds: float, resumed: bool, epoch: int = 0) -> dict:
@@ -1117,6 +1310,9 @@ class Debate:
             raise DebateError("nothing to resume: the debate has not started")
         if state["ended"]:
             return state
+        if state["to_move"] == "evil":
+            # Ends the idle time of an interrupted or killed Evil Nick move: not charged to the debate's time budget.
+            self.events.append("resumed", None, {})
         return self.advance()
 
     def architect_turn(self, message: str) -> dict:

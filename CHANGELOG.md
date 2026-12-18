@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.16
+
+- Record each Evil Nick call before dispatch: retry feedback, exact prompts, session identity and time
+  budget. A resumed debate continues that call. It no longer rebuilds a different prompt in the same
+  directory. A reply that completed before an interruption is reused and applied exactly once. Protocol
+  attempts are counted from the debate log, so a restart does not reset them.
+- Resend the exact tool-less request, including the role's transcript, when an interrupted call is resumed.
+  Each attempt keeps its directory, so the journaled context calls are reused without new inference.
+- Retry an interrupted tool-less context call at most once, with its original request. The interrupted
+  attempt and its dispatch journal are kept, and the retry is journaled. A changed request is still
+  refused. Time already spent is charged, so a resume does not renew the delivery budget. Writable and
+  tool-using calls get no new replay.
+- Allow rereading an original, notes or index page. Delivery stops with `context_no_progress` after three
+  consecutive requests that bring no new page. An invalid page request no longer restarts the original-page
+  delivery. Calls recorded with the v0.4.15 instruction wording keep their request identities.
+- Headless Claude hosts run `dev debate start|turn|resume` as monitored background tasks. They wait for the
+  completion notification and stop the task with TaskStop at the deadline. The host checks at launch that
+  Bash, Monitor and TaskStop are available. Host usage is summed over all turns. The workflow and skills
+  are updated.
+- Time a debate spends waiting for `resume` is no longer charged to its time budget.
+- To continue a debate interrupted under v0.4.15, upgrade and run `nicks dev debate <plan> resume`. It
+  finds the interrupted retry from its saved request evidence and reuses its completed context calls.
+
 ## 0.4.15
 
 - Register dynamically loaded test modules in `sys.modules` before executing

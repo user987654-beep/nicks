@@ -8,8 +8,9 @@ description: Review Git diffs, arbitrate independently, plan and execute develop
 Read [the shared workflow](WORKFLOW.md) before operating the Council.
 Use `NICKS_HOST=antigravity`; choose the subscription profile independently. For an Antigravity-only run set
 `NICKS_SUBSCRIPTION_PROFILE=antigravity-only`. Invoke the checkout's `bin/nicks` if `nicks` is not installed.
-Run every Council command in the foreground and wait for it to finish; Council commands are bounded to about
-ten minutes, and when `dev execute` pauses on its time budget, call it again.
+Run every Council command and wait for it to finish; Council commands are bounded to about ten minutes, and when
+`dev execute` pauses on its time budget, call it again. The design-debate commands (`dev debate start|turn|resume`) can
+take longer: while one is still running, wait for it with your command status tool.
 
 For a new feature, complete the shared requirements intake before acting as Architect Nick. Reuse an accepted
 specification on continuation; never repeat intake for tasks, rework or judicial retries. Then act as

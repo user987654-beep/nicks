@@ -420,7 +420,7 @@ def classify_claude_error(text: str) -> str:
 
 
 def parse_claude_stream(path: Path) -> dict:
-    out = {"init": {}, "texts": [], "result": {}, "unparsed": [], "overage": False}
+    out = {"init": {}, "texts": [], "result": {}, "results": [], "unparsed": [], "overage": False}
     seen: dict[str, int] = {}
     for line in path.read_bytes().decode("utf-8", errors="replace").splitlines():
         if not line.strip():
@@ -442,7 +442,8 @@ def parse_claude_stream(path: Path) -> dict:
                 seen[key] = len(out["texts"])
                 out["texts"].append(text)
         elif ev.get("type") == "result":
-            out["result"] = ev
+            out["result"] = ev                  # the final one; a session re-invoked by notifications has several
+            out["results"].append(ev)
         elif ev.get("type") == "rate_limit_event" and (ev.get("rate_limit_info") or {}).get("isUsingOverage"):
             out["overage"] = True      # the subscription window was exceeded and PAID overage was used
     return out
